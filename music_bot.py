@@ -235,7 +235,6 @@ sp = spotipy.Spotify(auth_manager=SpotifyClientCredentials(
 
 # ---------- Seek/Playback State ----------
 CURRENT_TRACK: Dict[int, dict] = {}       # per-guild "now playing"
-SEEK_SUPPRESS_AFTER: Dict[int, bool] = {} # suppress after-callback on seek restarts
 
 # ---------- Queue ----------
 SONG_QUEUES = defaultdict(deque)  # guild_id -> pending tracks
@@ -514,11 +513,17 @@ async def join(ctx):
 @bot.command()
 async def leave(ctx):
     """Leaves Voice Channel"""
-    if ctx.voice_client:
-        await ctx.voice_client.disconnect()
-        await ctx.send("Left the voice channel.")
-    else:
-        await ctx.send("I am not in a voice channel.")
+    guild_id = ctx.guild.id
+    async with PLAYBACK_LOCKS[guild_id]:
+        voice = ctx.voice_client
+        if voice:
+            track = CURRENT_TRACK.get(guild_id, {})
+            track.pop("playback_id", None)
+            task = track.pop("progress_task", None)
+            if task is not None:
+                task.cancel()
+            await voice.disconnect()
+    await ctx.send("Left the voice channel." if voice else "I am not in a voice channel.")
 
 @bot.command()
 async def play(ctx, *, song_name):
@@ -695,9 +700,14 @@ async def maybe_fill_radio(ctx):
 
 
 # ---------- Core: play_next ----------
-async def play_next(ctx, resume_data=None, seek_to: int | None = None):
-    async with PLAYBACK_LOCKS[ctx.guild.id]:
+async def play_next(ctx, resume_data=None, seek_to: int | None = None, *, finished_id=None):
+    guild_id = ctx.guild.id
+    async with PLAYBACK_LOCKS[guild_id]:
         voice = ctx.voice_client
+        if finished_id is not None:
+            current_id = CURRENT_TRACK.get(guild_id, {}).get("playback_id")
+            if current_id is not finished_id or not voice or not voice.is_connected():
+                return
         if voice and (voice.is_playing() or voice.is_paused()):
             return
         await _play_next_locked(ctx, resume_data, seek_to)
@@ -791,14 +801,15 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
             await ctx.send("Error loading the track.")
             return
 
-    # After-callback: only advance when not a seek
+    # A delayed callback can advance only its own playback session.
+    playback_id = object()
+
     def after_playing(error):
         if error:
             print(f"Playback error: {error}")
-        if SEEK_SUPPRESS_AFTER.get(guild_id):
-            SEEK_SUPPRESS_AFTER[guild_id] = False
-            return
-        fut = asyncio.run_coroutine_threadsafe(play_next(ctx), bot.loop)
+        fut = asyncio.run_coroutine_threadsafe(
+            play_next(ctx, finished_id=playback_id), bot.loop
+        )
         try:
             fut.result()
         except Exception as e:
@@ -815,6 +826,7 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
     # Cache direct URL for instant future seeks
     direct_url = player.data.get("url")
     CURRENT_TRACK[guild_id] = {
+        "playback_id": playback_id,
         "query": song,
         "data": player.data,
         "duration": duration_secs,
@@ -869,7 +881,7 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
         else:
             target_seconds = max(0, int(target_seconds))
 
-        SEEK_SUPPRESS_AFTER[guild_id] = True
+        CURRENT_TRACK[guild_id].pop("playback_id", None)
         ctx.voice_client.stop()
 
         ct = CURRENT_TRACK.get(guild_id) or {}
