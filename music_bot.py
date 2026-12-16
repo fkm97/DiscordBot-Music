@@ -93,7 +93,7 @@ async def resolve_title_for_url(url: str) -> str | None:
                     title = (data or {}).get("title")
                     if title:
                         if vid:
-                            QUEUE_TITLE_CACHE[vid] = title
+                            cache_title(vid, title)
                         return title
     except Exception:
         pass
@@ -108,7 +108,7 @@ async def resolve_title_for_url(url: str) -> str | None:
             return None
     title = await loop.run_in_executor(None, _extract)
     if title and vid:
-        QUEUE_TITLE_CACHE[vid] = title
+        cache_title(vid, title)
     return title
 
 # In your main script file
@@ -122,6 +122,15 @@ TITLE_RESOLVER_TASK = None               # background task handle
 TITLE_RESOLVE_QUEUE: asyncio.Queue       # created in on_ready()
 
 _YT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+MAX_CACHED_TITLES = 2000
+
+
+def cache_title(video_id, title):
+    if video_id not in QUEUE_TITLE_CACHE and len(QUEUE_TITLE_CACHE) >= MAX_CACHED_TITLES:
+        del QUEUE_TITLE_CACHE[next(iter(QUEUE_TITLE_CACHE))]
+    QUEUE_TITLE_CACHE[video_id] = title
+
 
 def extract_video_id(url_or_id: str) -> Optional[str]:
     s = str(url_or_id).strip()
@@ -166,7 +175,7 @@ async def _title_resolver_worker():
                     return None
             title = await loop.run_in_executor(None, _extract)
             if title:
-                QUEUE_TITLE_CACHE[vid] = title
+                cache_title(vid, title)
         finally:
             _TITLE_RESOLVE_INFLIGHT.discard(vid)
             TITLE_RESOLVE_QUEUE.task_done()
@@ -1314,7 +1323,7 @@ async def ytplaylist(ctx, *, arg: str):
         title = e.get("title") or full_url
 
         # Seed cache and enqueue as dict (better queue rendering)
-        QUEUE_TITLE_CACHE[vid_id] = title
+        cache_title(vid_id, title)
         song_queue.append({"title": title, "url": full_url})
         added += 1
 
