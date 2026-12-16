@@ -237,7 +237,7 @@ CURRENT_TRACK: Dict[int, dict] = {}       # per-guild "now playing"
 SEEK_SUPPRESS_AFTER: Dict[int, bool] = {} # suppress after-callback on seek restarts
 
 # ---------- Queue ----------
-song_queue = deque()
+SONG_QUEUES = defaultdict(deque)  # guild_id -> pending tracks
 
 # ---------- yt-dlp options ----------
 ytdl_format_options = {
@@ -499,6 +499,7 @@ async def leave(ctx):
 @bot.command()
 async def play(ctx, *, song_name):
     """Plays the song. Format !play [songName or YouTube URL]"""
+    song_queue = SONG_QUEUES[ctx.guild.id]
     if not ctx.author.voice:
         await ctx.send("You are not connected to a voice channel.")
         return
@@ -538,11 +539,12 @@ async def play(ctx, *, song_name):
 @bot.command()
 async def remove(ctx, index: int):
     """"Removed a song from the queue. Format: !remove [queueNumber]"""
-    global song_queue
+    song_queue = SONG_QUEUES[ctx.guild.id]
     try:
         song_list = list(song_queue)
         removed_song = song_list.pop(index - 1)
-        song_queue = deque(song_list)
+        song_queue.clear()
+        song_queue.extend(song_list)
         await ctx.send(f"Removed {removed_song} from the queue.")
     except IndexError:
         await ctx.send("Could not find a song with that index.")
@@ -552,12 +554,13 @@ async def remove(ctx, index: int):
 @bot.command()
 async def shift(ctx, index: int):
     """Shifts the song to the top of the queue. Format: !shift [queueNumber]"""
-    global song_queue
+    song_queue = SONG_QUEUES[ctx.guild.id]
     try:
         song_list = list(song_queue)
         song = song_list.pop(index - 1)
         song_list.insert(0, song)
-        song_queue = deque(song_list)
+        song_queue.clear()
+        song_queue.extend(song_list)
         await ctx.send(f"Shifted {song} to the top of the queue.")
     except IndexError:
         await ctx.send("Could not find a song at that queue position.")
@@ -591,10 +594,11 @@ async def start(ctx):
 @bot.command()
 async def shuffle(ctx):
     """Shuffles queue"""
-    global song_queue
+    song_queue = SONG_QUEUES[ctx.guild.id]
     tmp = list(song_queue)
     random.shuffle(tmp)
-    song_queue = deque(tmp)
+    song_queue.clear()
+    song_queue.extend(tmp)
     await ctx.send("Queue shuffled.")
 
 # ---------- Autoplay (Smart Radio) ----------
@@ -627,6 +631,7 @@ async def maybe_fill_radio(ctx):
     based on the last played video's id.
     """
     guild_id = ctx.guild.id
+    song_queue = SONG_QUEUES[guild_id]
     if not AUTOPLAY_ENABLED[guild_id]:
         return
 
@@ -668,6 +673,7 @@ async def maybe_fill_radio(ctx):
 # ---------- Core: play_next ----------
 async def play_next(ctx, resume_data=None, seek_to: int | None = None):
     guild_id = ctx.guild.id
+    song_queue = SONG_QUEUES[guild_id]
 
     # Previous Now Playing message (keep for seek edits, replace on new song)
     prev_msg_id = CURRENT_TRACK.get(guild_id, {}).get("message_id")
@@ -921,6 +927,7 @@ async def play_next(ctx, resume_data=None, seek_to: int | None = None):
 @bot.command()
 async def spotify(ctx, *, url: str):
     """Use this to load a Spotify playlist. Format: !spotify [spotifyLink]"""
+    song_queue = SONG_QUEUES[ctx.guild.id]
     try:
         playlist_id = url.split('playlist/')[1].split('?')[0]
     except IndexError:
@@ -948,6 +955,7 @@ async def spotify(ctx, *, url: str):
 @bot.command()
 async def queue(ctx):
     """Shows the entire queue with REAL titles; resolves missing ones quickly; no heavy previews."""
+    song_queue = SONG_QUEUES[ctx.guild.id]
     if not song_queue:
         await ctx.send("The queue is empty.")
         return
@@ -1064,7 +1072,7 @@ async def skip(ctx):
 @bot.command()
 async def clear(ctx):
     """Clears the entire song queue."""
-    global song_queue
+    song_queue = SONG_QUEUES[ctx.guild.id]
     song_queue.clear()
     await ctx.send("🧹 The song queue has been cleared.")
 
@@ -1126,6 +1134,7 @@ async def ytplaylist(ctx, *, arg: str):
     Usage:
       !ytplaylist <playlist_url> [--limit N]
     """
+    song_queue = SONG_QUEUES[ctx.guild.id]
     # Parse optional --limit N
     limit = None
     m = re.search(r"--limit\s+(\d+)", arg)
