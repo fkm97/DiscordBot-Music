@@ -958,7 +958,7 @@ async def spotify(ctx, *, url: str):
         return
 
     try:
-        results = sp.playlist_tracks(playlist_id)
+        results = await asyncio.to_thread(sp.playlist_tracks, playlist_id)
         added = 0
         for item in results['items']:
             track = item['track']
