@@ -447,6 +447,9 @@ async def check_voice_command(ctx):
 
 class SeekView(View):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.is_finished():
+            await interaction.response.send_message("This track has ended.", ephemeral=True)
+            return False
         if in_bot_channel(self.ctx.voice_client, interaction.user):
             return True
         await interaction.response.send_message(
@@ -459,7 +462,7 @@ class SeekView(View):
         get_elapsed(): () -> int   current elapsed seconds
         do_seek(target_seconds: int): coroutine to perform the seek
         """
-        super().__init__(timeout=120)
+        super().__init__(timeout=None)
         self.ctx = ctx
         self.duration = max(1, int(duration_secs))
         self.get_elapsed = get_elapsed
@@ -579,6 +582,18 @@ async def join(ctx):
     except discord.ClientException as e:
         await ctx.send(f"An error occurred: {e}")
 
+async def retire_controls(track):
+    view = track.pop("view", None)
+    if view is not None:
+        view.stop()
+    message = track.pop("controls_message", None)
+    if message is not None:
+        try:
+            await message.edit(view=None)
+        except discord.HTTPException:
+            pass
+
+
 @bot.command()
 async def leave(ctx):
     """Leaves Voice Channel"""
@@ -592,6 +607,7 @@ async def leave(ctx):
             if task is not None:
                 task.cancel()
             await voice.disconnect()
+            await retire_controls(track)
     await ctx.send("Left the voice channel." if voice else "I am not in a voice channel.")
 
 @bot.command()
@@ -787,7 +803,10 @@ async def play_next(ctx, resume_data=None, seek_to: int | None = None, *, finish
         voice = ctx.voice_client
         if finished_id is not None:
             current_id = CURRENT_TRACK.get(guild_id, {}).get("playback_id")
-            if current_id is not finished_id or not voice or not voice.is_connected():
+            if current_id is not finished_id:
+                return
+            if not voice or not voice.is_connected():
+                await retire_controls(CURRENT_TRACK[guild_id])
                 return
         if voice and (voice.is_playing() or voice.is_paused()):
             return
@@ -802,6 +821,8 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
     if previous_task is not None:
         previous_task.cancel()
         await asyncio.gather(previous_task, return_exceptions=True)
+
+    await retire_controls(CURRENT_TRACK.get(guild_id, {}))
 
     # Previous Now Playing message (keep for seek edits, replace on new song)
     prev_msg_id = CURRENT_TRACK.get(guild_id, {}).get("message_id")
@@ -1031,15 +1052,11 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
         except Exception:
             now_playing_msg = await ctx.send(embed=embed, view=seek_view)
     else:
-        if prev_msg_id:
-            try:
-                old = await ctx.channel.fetch_message(prev_msg_id)
-                await old.edit(view=None)
-            except Exception:
-                pass
         now_playing_msg = await ctx.send(embed=embed, view=seek_view)
 
     CURRENT_TRACK[guild_id]["message_id"] = now_playing_msg.id
+    CURRENT_TRACK[guild_id]["view"] = seek_view
+    CURRENT_TRACK[guild_id]["controls_message"] = now_playing_msg
 
     # --- Throttled progress updater (avoid 429s) ---
     async def update_progress():
