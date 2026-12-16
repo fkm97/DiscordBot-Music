@@ -1,14 +1,44 @@
 import asyncio
 import datetime
 import json
+import os
 import random
 import re
+import subprocess
+import sys
 import tempfile
 import time
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import parse_qs, urlparse
+
+# Only upgrade these distributions. In particular, keep the installed davey version.
+STARTUP_PACKAGES = ("discord.py", "yt-dlp", "spotipy", "ffmpeg", "aiohttp")
+
+
+def update_startup_packages():
+    if getattr(sys, "frozen", False) or os.environ.get("MUSIC_BOT_AUTO_UPDATE") == "0":
+        return
+
+    pip = [sys.executable, "-m", "pip", "--disable-pip-version-check",
+           "--no-input", "--retries", "1", "--timeout", "5"]
+    for args in (
+        ["install", "--upgrade", "--no-deps", "pip"],
+        ["list", "--outdated"],
+        # The ffmpeg Python distribution is separate from the system executable.
+        ["install", "--upgrade", "--no-deps", *STARTUP_PACKAGES],
+    ):
+        print("[updates]", " ".join(args), flush=True)
+        try:
+            subprocess.run(pip + args, check=True)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            print(f"[updates] Step failed, continuing: {exc}", flush=True)
+
+
+if __name__ == "__main__":
+    update_startup_packages()
+
 
 import aiohttp
 import discord
@@ -1361,10 +1391,3 @@ if __name__ == "__main__":
         # Clean up the aiohttp session when the bot stops
         if HTTP_SESSION is not None and not HTTP_SESSION.closed:
             asyncio.run(HTTP_SESSION.close())
-
-# HOW TO UPDATE LIBRARIES
-# python -m pip install --upgrade pip
-# pip list --outdated
-# CRITICAL LIBRARIES
-# pip install -U discord.py yt-dlp spotipy ffmpeg aiohttp
-
