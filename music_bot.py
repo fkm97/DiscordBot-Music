@@ -569,6 +569,9 @@ async def play(ctx, *, song_name):
 async def remove(ctx, index: int):
     """"Removed a song from the queue. Format: !remove [queueNumber]"""
     song_queue = SONG_QUEUES[ctx.guild.id]
+    if not 1 <= index <= len(song_queue):
+        await ctx.send("Choose a position from !queue, starting at 1.")
+        return
     try:
         song_list = list(song_queue)
         removed_song = song_list.pop(index - 1)
@@ -584,6 +587,9 @@ async def remove(ctx, index: int):
 async def shift(ctx, index: int):
     """Shifts the song to the top of the queue. Format: !shift [queueNumber]"""
     song_queue = SONG_QUEUES[ctx.guild.id]
+    if not 1 <= index <= len(song_queue):
+        await ctx.send("Choose a position from !queue, starting at 1.")
+        return
     try:
         song_list = list(song_queue)
         song = song_list.pop(index - 1)
