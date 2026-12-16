@@ -530,17 +530,6 @@ class SeekView(View):
         self_parent = self
         await interaction.response.send_modal(JumpModal())
 
-# ---------- Utility: is YT playlist ----------
-def _is_youtube_playlist(url: str) -> bool:
-    try:
-        p = urlparse(url)
-        if "youtube.com" in p.netloc or "music.youtube.com" in p.netloc:
-            qs = parse_qs(p.query)
-            return "list" in qs and len(qs["list"]) > 0
-        return False
-    except Exception:
-        return False
-
 # ---------- Bot Events ----------
 @bot.event
 async def on_ready():
