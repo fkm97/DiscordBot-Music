@@ -55,11 +55,11 @@ The Now Playing controls support skipping, toggling autoplay, moving by 5 or 10 
 
 ## Automatic updates at startup
 
-Running `python music_bot.py` inside a dedicated virtual environment runs pip before importing the bot libraries. Each process start, including a systemd restart, checks and upgrades the packages in `requirements.txt` and their dependencies. Discord reconnects within the same process skip this step. System Python, packaged executables and the host FFmpeg installation are left alone.
+Running `python music_bot.py` with regular Python or a virtual environment runs pip through that same interpreter before importing the bot libraries. Each process start, including a systemd restart, checks and upgrades the packages in `requirements.txt` and their dependencies. Discord reconnects within the same process skip this step. With regular Python, upgrades can affect other projects sharing that installation. Packaged executables skip this step. The host FFmpeg installation is unchanged.
 
 Startup waits for pip. Each network request has a 10-second socket timeout and one retry. There is no overall deadline. If pip fails, the bot logs the error and tries to start with the packages available. An incompatible release or a partial install can still prevent startup. There is no automatic rollback.
 
-For troubleshooting, run `MUSIC_BOT_AUTO_UPDATE=0 python music_bot.py`. For systemd, set `Environment=MUSIC_BOT_AUTO_UPDATE=0` in the service's `[Service]` section and reload and restart the unit. Inspect logs with `journalctl -u discordbot -b`.
+For troubleshooting, run `MUSIC_BOT_AUTO_UPDATE=0 python music_bot.py`. In Windows Command Prompt, run `set MUSIC_BOT_AUTO_UPDATE=0` before starting the bot. Run `set MUSIC_BOT_AUTO_UPDATE=` to restore automatic updates. For systemd, set `Environment=MUSIC_BOT_AUTO_UPDATE=0` in the service's `[Service]` section and reload and restart the unit. Inspect logs with `journalctl -u discordbot -b`.
 
 ## Storage and deployment
 

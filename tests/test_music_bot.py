@@ -194,14 +194,19 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
                 self.app.upgrade_dependencies()
             self.assertEqual(run.call_count, 2)
 
-    def test_upgrade_skips_system_python_frozen_and_disabled(self):
+    def test_upgrade_runs_with_regular_python(self):
+        with patch.object(self.app.subprocess, "run") as run, \
+             patch.dict(self.app.os.environ, {"MUSIC_BOT_AUTO_UPDATE": "1"}), \
+             patch.object(sys, "prefix", sys.base_prefix):
+            self.app.upgrade_dependencies()
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][:4], [sys.executable, "-m", "pip", "install"])
+
+    def test_upgrade_skips_frozen_and_disabled(self):
         with patch.object(self.app.subprocess, "run") as run, \
              patch.dict(self.app.os.environ, {"MUSIC_BOT_AUTO_UPDATE": "1"}):
-            with patch.object(sys, "prefix", sys.base_prefix):
+            with patch.object(sys, "frozen", True, create=True):
                 self.app.upgrade_dependencies()
-            with patch.object(sys, "prefix", "test-venv"):
-                with patch.object(sys, "frozen", True, create=True):
-                    self.app.upgrade_dependencies()
-                self.app.os.environ["MUSIC_BOT_AUTO_UPDATE"] = "0"
-                self.app.upgrade_dependencies()
+            self.app.os.environ["MUSIC_BOT_AUTO_UPDATE"] = "0"
+            self.app.upgrade_dependencies()
             run.assert_not_called()

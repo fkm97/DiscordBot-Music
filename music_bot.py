@@ -19,8 +19,8 @@ def upgrade_dependencies():
     if os.environ.get("MUSIC_BOT_AUTO_UPDATE") == "0":
         print("[updates] Automatic upgrades disabled.", flush=True)
         return
-    if getattr(sys, "frozen", False) or sys.prefix == sys.base_prefix:
-        print("[updates] Skipping upgrades outside a Python virtual environment.", flush=True)
+    if getattr(sys, "frozen", False):
+        print("[updates] Skipping upgrades for a packaged executable.", flush=True)
         return
 
     requirements = Path(__file__).resolve().with_name("requirements.txt")
