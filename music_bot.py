@@ -676,6 +676,11 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
     guild_id = ctx.guild.id
     song_queue = SONG_QUEUES[guild_id]
 
+    previous_task = CURRENT_TRACK.get(guild_id, {}).pop("progress_task", None)
+    if previous_task is not None:
+        previous_task.cancel()
+        await asyncio.gather(previous_task, return_exceptions=True)
+
     # Previous Now Playing message (keep for seek edits, replace on new song)
     prev_msg_id = CURRENT_TRACK.get(guild_id, {}).get("message_id")
 
@@ -942,7 +947,7 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
 
             await asyncio.sleep(0.5)
 
-    bot.loop.create_task(update_progress())
+    CURRENT_TRACK[guild_id]["progress_task"] = asyncio.create_task(update_progress())
 
 
 
