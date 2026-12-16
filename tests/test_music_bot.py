@@ -16,6 +16,7 @@ def load_bot():
         "spotipy.oauth2", "aiohttp", "credentials", "browser_cookie3",
     )}
     discord = modules["discord"]
+    discord.AudioSource = object
     discord.PCMVolumeTransformer = object
     discord.ui = modules["discord.ui"]
     discord.ui.View = object
@@ -315,3 +316,101 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+
+    def test_audio_options_consistent_on_seek_and_local_playback(self):
+        app = self.app
+        self.assertEqual(app.ytdl_format_options["format"], "bestaudio/best")
+        with patch.dict(app.os.environ, MUSIC_BOT_NORMALIZE="1"):
+            stream = app.playback_options(True)
+            seek = app.playback_options(True, 45)
+            local = app.playback_options(False, 45)
+        self.assertEqual(seek["before_options"], "-ss 45 " + stream["before_options"])
+        self.assertNotIn("nobuffer", seek["before_options"])
+        self.assertNotIn("reconnect", local["before_options"])
+        self.assertEqual(stream["options"], seek["options"])
+        self.assertEqual(stream["options"], local["options"])
+        self.assertIn("loudnorm", stream["options"])
+        self.assertIn("alimiter", stream["options"])
+        with patch.dict(app.os.environ, MUSIC_BOT_NORMALIZE="0"):
+            self.assertNotIn("-af", app.playback_options(True)["options"])
+
+    def test_full_buffer_stops_while_paused(self):
+        app = self.app
+        source = Mock()
+        source.read.return_value = b"x" * 3840
+        buffer = app.BufferedPCM(source)
+        try:
+            self.assertTrue(buffer.ready.wait(2))
+            self.assertLessEqual(buffer.START_FRAMES, buffer.frames.qsize())
+            self.assertLessEqual(buffer.frames.qsize(), 100)
+        finally:
+            buffer.cleanup()
+        buffer.cleanup()
+        source.cleanup.assert_called_once()
+        self.assertFalse(buffer.worker.is_alive())
+
+    def test_stall_sends_silence_without_consuming_music_or_skipping_frames(self):
+        app = self.app
+        gate = app.threading.Event()
+        first, last = b"x" * 3840, b"y" * 3840
+
+        def stream():
+            yield from [first] * 50
+            gate.wait(3)
+            yield last
+            yield b""
+
+        source = SimpleNamespace(read=stream().__next__, cleanup=gate.set)
+        buf = app.BufferedPCM(source)
+        track = dict(source=SimpleNamespace(played_seconds=0), duration=90, base_seek=20)
+        try:
+            self.assertTrue(buf.ready.wait(2))
+            self.assertEqual([buf.read() for _ in range(50)], [first] * 50)
+            for _ in range(800):
+                self.assertEqual(buf.read(), bytes(3840))
+            track["source"].played_seconds = buf.played_frames / 50
+            self.assertEqual(app.position(track), 21)
+            gate.set()
+            buf.worker.join(timeout=2)
+            self.assertEqual(buf.read(), last)
+            self.assertEqual(buf.read(), b"")
+            self.assertEqual(buf.played_frames, 51)
+            self.assertEqual(buf.silent_frames, 800)
+        finally:
+            buf.cleanup()
+
+    def test_sustained_stall_times_out_by_elapsed_time(self):
+        app = self.app
+        gate = app.threading.Event()
+        source = SimpleNamespace(read=lambda: gate.wait(3) and b"", cleanup=gate.set)
+        buf = app.BufferedPCM(source)
+        try:
+            with patch.object(app, "time") as clock:
+                clock.monotonic.side_effect = [100, 114.99, 115]
+                self.assertEqual(buf.read(), buf.SILENCE)
+                self.assertEqual(buf.read(), buf.SILENCE)
+                with self.assertRaises(TimeoutError):
+                    buf.read()
+        finally:
+            buf.cleanup()
+
+    async def test_startup_failure_cleans_up_decoder(self):
+        app = self.app
+        source = app.discord.FFmpegPCMAudio.return_value
+        source.read.side_effect = OSError("decoder failed")
+        with self.assertRaisesRegex(OSError, "decoder failed"):
+            await app.YTDLSource.from_direct_url("test", data={}, seek=10)
+        source.cleanup.assert_called_once()
+
+    def test_short_track_drains_before_decoder_error(self):
+        app = self.app
+        source = Mock()
+        source.read.side_effect = [b"a" * 3840, OSError("read failed")]
+        buf = app.BufferedPCM(source)
+        try:
+            self.assertTrue(buf.ready.wait(2))
+            self.assertEqual(buf.read(), b"a" * 3840)
+            with self.assertRaisesRegex(OSError, "read failed"):
+                buf.read()
+        finally:
+            buf.cleanup()

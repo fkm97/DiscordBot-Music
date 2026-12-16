@@ -61,6 +61,14 @@ The player reuses its message as songs change in the same channel. Select **Seek
 
 Each server starts with 50% volume. Volume, repeat settings and up to 50 recent starts live in memory and reset on process restart. Seeking does not create a history entry. Use `!replay 26` through `!replay 50` to access older entries.
 
+## Audio playback
+
+The bot requests yt-dlp’s best available audio-only format, with a combined stream as fallback. Streaming, downloaded tracks and seeking use the same FFmpeg processing. Single-pass loudness normalization targets −16 LUFS with a −2 dBTP true-peak target. A final limiter leaves approximately 1 dB of sample headroom before the existing volume control.
+
+Use an FFmpeg build with the `loudnorm`, `aresample` and `alimiter` filters. Processing can increase CPU use and add delay when starting or seeking, particularly on live streams. Set `MUSIC_BOT_NORMALIZE=0` before starting the bot to bypass both loudness processing and the final limiter while retaining buffering. In Windows Command Prompt, run `set MUSIC_BOT_NORMALIZE=0` in the same window before `python music_bot.py`.
+
+Playback starts after one second of decoded audio is ready, or sooner for shorter clips. Each active player holds up to two seconds of PCM. If the buffer runs dry, Discord receives silence while the track position waits for music. An uninterrupted 15-second stall ends that playback attempt. Look for `[audio]` in the console after a track ends or is skipped to see how much silence the bot inserted. This reports source stalls, not network loss between Discord and a listener.
+
 ## Storage and deployment
 
 The bot stores pending track names, URLs and available duration and requester metadata under `~/.discordbot-music/queues/` in the account running the process. Use persistent storage and the same service account across deployments. A restart restores pending tracks without reconnecting to voice or resuming the current song.

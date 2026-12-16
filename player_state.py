@@ -29,8 +29,12 @@ def title_of(item):
 
 
 def position(track):
-    end = track.get("paused_at")
-    elapsed = track["base_seek"] + (time.monotonic() if end is None else end) - track["clock"]
+    # Count delivered music frames so buffering silence never advances A–B loops.
+    played = getattr(track.get("source"), "played_seconds", None)
+    if played is None:
+        end = track.get("paused_at")
+        played = (time.monotonic() if end is None else end) - track["clock"]
+    elapsed = track["base_seek"] + played
     return max(0, min(int(elapsed), track["duration"] or int(elapsed)))
 
 
