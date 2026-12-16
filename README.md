@@ -45,17 +45,25 @@ Join a voice channel, then send `!play song name` in a text channel. Once the bo
 | `!queue` | Browse ten pending tracks per page. |
 | `!remove 2` / `!shift 2` | Remove the second pending track or move it to the front. Positions start at 1. |
 | `!shuffle` / `!clear` | Shuffle or empty the pending queue. |
+| `!pause` / `!resume` | Pause or resume the track and progress display. |
+| `!volume` / `!vol 65` | Show or set volume (0–100). The buttons adjust by 10. |
+| `!loop one` / `!loop queue` / `!loop off` | Repeat a track, rotate completed tracks to the back, or turn repeat off. |
+| `!loop 3` / `!loop 1:20 2:15` | Request 3 additional plays (1–99) or loop a section of at least 5 seconds. Section timing is approximate. |
+| `!history 10` / `!recent` | Browse up to 25 recent starts and select a track to replay. |
+| `!replay 1` / `!previous` | Replay the latest start or the preceding track immediately. History includes the current song. |
 | `!skip` / `!skip_command` | Stop the current song and advance. |
 | `!spotify <playlist URL>` | Import a Spotify playlist in order. Join voice to start it. |
 | `!ytplaylist <URL> --limit 25` | Import a YouTube or YouTube Music playlist. The default limit is 100. Aliases are `!ytpl` and `!ytmplaylist`. |
 | `!autoplay` / `!radio` | Show status. Use `!autoplay on`, `!autoplay off` or `!autoplay limit 10` to configure related tracks. The limit ranges from 1 to 25. |
 | `!help` / `!help play` | List commands or show help for a specific command. |
 
-The Now Playing controls support skipping, toggling autoplay, moving by 5 or 10 seconds, and jumping to a percentage or timestamp.
+The player reuses its message as songs change in the same channel. Select **Seek** to reveal 5- and 10-second jumps, a timestamp entry and a percentage menu for tracks with a known length. The queue summary includes a total when every pending duration is known. Skipping cancels single-track and section repeats and excludes the skipped song from queue rotation.
+
+Each server starts with 50% volume. Volume, repeat settings and up to 50 recent starts live in memory and reset on process restart. Seeking does not create a history entry. Use `!replay 26` through `!replay 50` to access older entries.
 
 ## Storage and deployment
 
-The bot stores pending track names and URLs under `~/.discordbot-music/queues/` in the account running the process. Use persistent storage and the same service account across deployments. A restart restores pending tracks without reconnecting to voice or resuming the current song.
+The bot stores pending track names, URLs and available duration and requester metadata under `~/.discordbot-music/queues/` in the account running the process. Use persistent storage and the same service account across deployments. A restart restores pending tracks without reconnecting to voice or resuming the current song.
 
 See [EC2 setup](instructionsEC2.txt) for the systemd service. After updating the code and dependencies, restart and inspect the service.
 
