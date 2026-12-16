@@ -414,3 +414,83 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
                 buf.read()
         finally:
             buf.cleanup()
+
+    async def test_failed_stream_retries_same_page_with_checked_m4a(self):
+        app = self.app
+        source = app.YTDLSource
+        source.ytdl.extract_info.return_value = {"url": "bad", "webpage_url": "page"}
+        extractor = app.youtube_dl.YoutubeDL.return_value.__enter__.return_value
+        fresh = {"url": "working", "webpage_url": "page"}
+        extractor.extract_info.return_value = fresh
+        source._open = AsyncMock(side_effect=[RuntimeError("no audio"), self.player])
+        player = await source.from_url_with_seek("song search", seek=42)
+        self.assertIs(player, self.player)
+        self.assertEqual(source._open.await_count, 2)
+        source._open.assert_awaited_with("working", fresh, True, 42)
+        extractor.extract_info.assert_called_once_with("page", download=False)
+        opts = app.youtube_dl.YoutubeDL.call_args.args[0]
+        self.assertEqual(opts["check_formats"], "selected")
+        self.assertTrue(opts["format"].startswith("bestaudio[ext=m4a]"))
+        self.assertEqual(source.ytdl_format_options["format"], "bestaudio/best")
+
+    async def test_failed_cached_seek_refreshes_url_once(self):
+        source = self.app.YTDLSource
+        fresh = {"url": "new"}
+        source._checked_stream = Mock(return_value=fresh)
+        source._open = AsyncMock(side_effect=[OSError("403"), self.player])
+        await source.from_direct_url("expired", data={"webpage_url": "page"}, seek=7)
+        source._checked_stream.assert_called_once_with("page")
+        source._open.assert_awaited_with("new", fresh, True, 7)
+
+    async def test_decoder_failure_preserves_queue_and_retry_can_start(self):
+        app = self.app
+        source = app.YTDLSource
+        # Exercise actual loading logic with simulated extraction and decoding.
+        source.from_url = source.from_url_with_seek
+        source.ytdl.extract_info.return_value = {"url": "blocked", "webpage_url": "page"}
+        source._checked_stream = Mock(return_value={"url": "also blocked"})
+        source._open = AsyncMock(side_effect=[OSError("403"), OSError("403"), self.player])
+        songs = [{"url": "first", "title": "A", "requester": "Radio"}, "next", "last"]
+        self.queue.extend(songs)
+        await app.save_queue(1)
+        await app.play_next(self.ctx)
+        self.voice.play.assert_not_called()
+        self.ctx.send.assert_awaited_once()
+        self.assertIn("!start", self.ctx.send.call_args.args[0])
+        self.assertEqual(list(self.queue), songs)
+        app.SONG_QUEUES.clear()
+        app.restore_queues()
+        self.assertEqual(list(app.SONG_QUEUES[1]), songs)
+        await app.start(self.ctx)
+        self.voice.play.assert_called_once()
+        self.assertEqual(list(app.SONG_QUEUES[1]), songs[1:])
+        source._checked_stream.assert_called_once_with("page")
+
+    async def test_clear_while_loading_does_not_resurrect_removed_tracks(self):
+        self.queue.extend(["first", "second"])
+
+        async def clear_during_load(*args, **kwargs):
+            await self.app.clear(self.ctx)
+            return self.player
+
+        self.player.cleanup = Mock()
+        self.app.YTDLSource.from_url.side_effect = clear_during_load
+        await self.app.play_next(self.ctx)
+        self.assertFalse(self.queue)
+        self.voice.play.assert_not_called()
+        self.player.cleanup.assert_called_once()
+
+    async def test_repeated_extraction_errors_do_not_drain_queue(self):
+        self.queue.extend(["one", "two", "three"])
+        self.app.YTDLSource.from_url.side_effect = ValueError("unavailable")
+        await self.app.play_next(self.ctx)
+        self.assertEqual(list(self.queue), ["two", "three"])
+        self.voice.play.assert_not_called()
+
+    def test_ffmpeg_receives_only_valid_user_agent_for_remote_sources(self):
+        app = self.app
+        agent = "Example Client/1.0 (Windows)"
+        args = app.shlex.split(app.playback_options(True, 20, agent)["before_options"])
+        self.assertEqual(args[args.index("-user_agent") + 1], agent)
+        self.assertNotIn("-user_agent", app.playback_options(False, 20, agent)["before_options"])
+        self.assertNotIn("-user_agent", app.playback_options(True, 20, "abc\r\nx")["before_options"])

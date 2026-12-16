@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -366,10 +367,12 @@ playlist_ytdl_opts = {
     "default_search": "auto",
 }
 # ---------- FFmpeg and Discord PCM pacing ----------
-def playback_options(remote, seek=None):
+def playback_options(remote, seek=None, user_agent=None):
     before = "-nostdin"
     if remote:
         before += " -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        if user_agent and not any(c in user_agent for c in ("\r", "\n", "\0")):
+            before += " -user_agent " + shlex.quote(user_agent)
     if seek is not None:
         before = f"-ss {int(seek)} {before}"
     options = "-vn -sn -dn"
@@ -457,6 +460,10 @@ class BufferedPCM(discord.AudioSource):
                 self.worker.join(timeout=1)
 
 
+class StreamStartupError(RuntimeError):
+    """No audio could be opened. Do not consume more queue entries."""
+
+
 # ---------- YTDLSource ----------
 class YTDLSource(discord.PCMVolumeTransformer):
     ytdl_format_options = ytdl_format_options.copy()
@@ -487,9 +494,30 @@ class YTDLSource(discord.PCMVolumeTransformer):
                 self._download_folder = None
 
     @classmethod
+    def _checked_stream(cls, page):
+        # Use a fresh extractor and check candidate URLs before returning one.
+        opts = dict(cls.ytdl_format_options, check_formats="selected",
+                    format="bestaudio[ext=m4a]/bestaudio/best", retries=1)
+        with youtube_dl.YoutubeDL(opts) as extractor:
+            data = extractor.extract_info(page, download=False)
+            return data["entries"][0] if "entries" in data else data
+
+    @classmethod
+    async def _open_stream(cls, direct_url, data, seek, page):
+        try:
+            return await cls._open(direct_url, data, True, seek)
+        except Exception as first:
+            print(f"[audio] Stream failed ({type(first).__name__}). Retrying with a checked format.")
+        try:
+            fresh = await asyncio.to_thread(cls._checked_stream, page)
+            return await cls._open(fresh["url"], fresh, True, seek)
+        except Exception as retry:
+            # Avoid posting media URLs or extractor diagnostics to Discord.
+            raise StreamStartupError(f"Stream retry failed ({type(retry).__name__})") from retry
+
+    @classmethod
     async def from_url_with_seek(cls, url, *, loop=None, stream=True, seek: Optional[int] = None):
         loop = loop or asyncio.get_running_loop()
-        folder = None
         if stream:
             try:
                 data = await loop.run_in_executor(
@@ -499,22 +527,23 @@ class YTDLSource(discord.PCMVolumeTransformer):
                 return await cls.from_url_with_seek(url, loop=loop, stream=False, seek=seek)
             if "entries" in data:
                 data = data["entries"][0]
-            filename = data["url"]
-        else:
-            data, filename, folder = await loop.run_in_executor(None, cls._download, url)
+            return await cls._open_stream(data["url"], data, seek, data.get("webpage_url") or url)
 
+        data, filename, folder = await loop.run_in_executor(None, cls._download, url)
         try:
-            player = await cls._open(filename, data, stream, seek)
-        except BaseException:
-            if folder is not None:
-                folder.cleanup()
+            player = await cls._open(filename, data, False, seek)
+        except BaseException as exc:
+            folder.cleanup()
+            if isinstance(exc, Exception):
+                raise StreamStartupError("Downloaded audio could not be opened") from exc
             raise
         player._download_folder = folder
         return player
 
     @classmethod
     async def _open(cls, filename, data, remote, seek):
-        raw = discord.FFmpegPCMAudio(filename, **playback_options(remote, seek))
+        agent = (data.get("http_headers") or {}).get("User-Agent")
+        raw = discord.FFmpegPCMAudio(filename, **playback_options(remote, seek, agent))
         buffer = BufferedPCM(raw)
         try:
             if not await asyncio.to_thread(buffer.ready.wait, buffer.TIMEOUT):
@@ -528,7 +557,9 @@ class YTDLSource(discord.PCMVolumeTransformer):
 
     @classmethod
     async def from_direct_url(cls, direct_url: str, *, data: dict, seek: Optional[int] = None):
-        """Apply the same filters and buffering after a cached seek."""
+        """Refresh a stale media link from its original page, preserving the seek."""
+        if data.get("webpage_url"):
+            return await cls._open_stream(direct_url, data, seek, data["webpage_url"])
         return await cls._open(direct_url, data, True, seek)
 
     @property
@@ -1193,9 +1224,10 @@ async def _start_track(ctx, previous, previous_message, resume_data, seek_to):
             if not previous_message:
                 await ctx.send("The queue is empty.")
             return
+        skipped_unavailable = False
         while song_queue:
-            item = song_queue.popleft()
-            await save_queue(ctx.guild.id)
+            # Keep the pending entry on disk until the decoder is ready.
+            item = song_queue[0]
             song = item.get("url") if isinstance(item, dict) else item
             provided_title = (item.get("title") or "") if isinstance(item, dict) else ""
 
@@ -1203,12 +1235,29 @@ async def _start_track(ctx, previous, previous_message, resume_data, seek_to):
                 player = await YTDLSource.from_url(
                     song, loop=bot.loop, stream=True
                 )
+            except StreamStartupError as exc:
+                print(f"[audio] {exc}")
+                await ctx.send("Audio could not start. Queue preserved. Try !start, "
+                               "or use !remove 1 then !start to skip the first track.")
+                return
             except Exception as e:
                 print(f"Failed to load {song}: {e}")
                 player = None
 
+            # The queue may have been cleared, reordered or edited while loading.
+            if not song_queue or song_queue[0] is not item:
+                if player:
+                    player.cleanup()
+                continue
+            if not player and skipped_unavailable:
+                await ctx.send("Two tracks failed to load. Stopped to protect the remaining queue. "
+                               "Use !start to retry.")
+                return
+            song_queue.popleft()
+            await save_queue(guild_id)
             if player:
                 break
+            skipped_unavailable = True
             if state.mode != "queue":
                 state.set_loop("off")
 
@@ -1243,6 +1292,10 @@ async def _start_track(ctx, previous, previous_message, resume_data, seek_to):
                 player = await YTDLSource.from_url(
                     song, loop=bot.loop, stream=True
                 )
+        except StreamStartupError as exc:
+            print(f"[audio] {exc}")
+            await ctx.send("Could not reopen the stream. Use !replay 1 to restart the song.")
+            return
         except Exception as e:
             await ctx.send(f"Failed to load song: {song}\nError: {e}")
             return
