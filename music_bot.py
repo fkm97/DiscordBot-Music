@@ -691,9 +691,30 @@ async def play_next(ctx, resume_data=None, seek_to: int | None = None):
         if len(song_queue) == 0:
             await ctx.send("The queue is empty.")
             return
-        item = song_queue.popleft()
-        song = item.get("url") if isinstance(item, dict) else item
-        provided_title = (item.get("title") if isinstance(item, dict) else None) or ""
+        while song_queue:
+            item = song_queue.popleft()
+            song = item.get("url") if isinstance(item, dict) else item
+            provided_title = (item.get("title") or "") if isinstance(item, dict) else ""
+
+            try:
+                player = await YTDLSource.from_url(
+                    song, loop=bot.loop, stream=True
+                )
+            except Exception as e:
+                print(f"Failed to load {song}: {e}")
+                player = None
+
+            if player:
+                break
+
+            try:
+                await ctx.send(
+                    f"Skipping unavailable track: {provided_title or song}"
+                )
+            except discord.HTTPException as e:
+                print(f"Could not send skip notice: {e}")
+        else:
+            return
     else:
         song = (
             (resume_data or {}).get("reextract_url")
@@ -702,27 +723,28 @@ async def play_next(ctx, resume_data=None, seek_to: int | None = None):
         )
         provided_title = ""
 
-    # Build player (fast path seeks reuse cached direct URL)
-    player = None
-    try:
-        if seek_to is not None and resume_data and resume_data.get("cached_direct_url"):
-            player = await YTDLSource.from_direct_url(
-                resume_data["cached_direct_url"],
-                data=(CURRENT_TRACK.get(guild_id) or {}).get("data", {}),
-                seek=int(seek_to),
-            )
-        else:
-            if seek_to is not None:
-                player = await YTDLSource.from_url_with_seek(song, loop=bot.loop, stream=True, seek=int(seek_to))
+        try:
+            if seek_to is not None and resume_data and resume_data.get("cached_direct_url"):
+                player = await YTDLSource.from_direct_url(
+                    resume_data["cached_direct_url"],
+                    data=(CURRENT_TRACK.get(guild_id) or {}).get("data", {}),
+                    seek=int(seek_to),
+                )
+            elif seek_to is not None:
+                player = await YTDLSource.from_url_with_seek(
+                    song, loop=bot.loop, stream=True, seek=int(seek_to)
+                )
             else:
-                player = await YTDLSource.from_url(song, loop=bot.loop, stream=True)
-    except Exception as e:
-        await ctx.send(f"Failed to load song: {song}\nError: {e}")
-        return
+                player = await YTDLSource.from_url(
+                    song, loop=bot.loop, stream=True
+                )
+        except Exception as e:
+            await ctx.send(f"Failed to load song: {song}\nError: {e}")
+            return
 
-    if not player:
-        await ctx.send("Error loading the track.")
-        return
+        if not player:
+            await ctx.send("Error loading the track.")
+            return
 
     # After-callback: only advance when not a seek
     def after_playing(error):
