@@ -356,7 +356,36 @@ class YTDLSource(discord.PCMVolumeTransformer):
         return cls(discord.FFmpegPCMAudio(filename, **cls.ffmpeg_options), data=data)
 
 # ---------- Seek Controls View ----------
+def in_bot_channel(voice, member):
+    state = getattr(member, "voice", None)
+    return bool(voice and state and state.channel and state.channel == voice.channel)
+
+
+@bot.check
+async def check_voice_command(ctx):
+    controls = {
+        "play", "start", "leave", "skip", "skip_command", "autoplay",
+        "remove", "shift", "shuffle", "clear", "spotify", "ytplaylist",
+    }
+    if not ctx.command or ctx.command.name not in controls:
+        return True
+    if not ctx.guild:
+        return False
+    if not ctx.voice_client or in_bot_channel(ctx.voice_client, ctx.author):
+        return True
+    await ctx.send("Join my voice channel to use this command.")
+    return False
+
+
 class SeekView(View):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if in_bot_channel(self.ctx.voice_client, interaction.user):
+            return True
+        await interaction.response.send_message(
+            "Join my voice channel to use these controls.", ephemeral=True
+        )
+        return False
+
     def __init__(self, ctx, *, duration_secs: int, get_elapsed, do_seek):
         """
         get_elapsed(): () -> int   current elapsed seconds
@@ -413,6 +442,8 @@ class SeekView(View):
         class JumpModal(discord.ui.Modal, title="Jump to time (mm:ss)"):
             t = discord.ui.TextInput(label="Time", placeholder="e.g., 1:23", required=True, max_length=8)
             async def on_submit(self, modal_interaction: discord.Interaction):
+                if not await self_parent.interaction_check(modal_interaction):
+                    return
                 text = str(self.t.value).strip()
                 try:
                     if ":" in text:
