@@ -337,23 +337,45 @@ class YTDLSource(discord.PCMVolumeTransformer):
     ytdl = youtube_dl.YoutubeDL(ytdl_format_options)
 
     @classmethod
-    async def from_url_with_seek(cls, url, *, loop=None, stream=True, seek: Optional[int] = None):
-        """Like from_url, but starts playback at `seek` seconds using FFmpeg -ss."""
-        loop = loop or asyncio.get_event_loop()
-
+    def _download(cls, url):
+        folder = tempfile.TemporaryDirectory(prefix="discord-music-")
         try:
-            data = await loop.run_in_executor(None, lambda: cls.ytdl.extract_info(url, download=not stream))
+            opts = dict(cls.ytdl_format_options)
+            opts["outtmpl"] = str(Path(folder.name) / "%(id)s.%(ext)s")
+            with youtube_dl.YoutubeDL(opts) as downloader:
+                data = downloader.extract_info(url, download=True)
+                if "entries" in data:
+                    data = data["entries"][0]
+                return data, downloader.prepare_filename(data), folder
         except Exception:
-            if stream:
-                # fallback to download if streaming fails
+            folder.cleanup()
+            raise
+
+    def cleanup(self):
+        try:
+            super().cleanup()
+        finally:
+            folder = getattr(self, "_download_folder", None)
+            if folder is not None:
+                folder.cleanup()
+                self._download_folder = None
+
+    @classmethod
+    async def from_url_with_seek(cls, url, *, loop=None, stream=True, seek: Optional[int] = None):
+        loop = loop or asyncio.get_running_loop()
+        folder = None
+        if stream:
+            try:
+                data = await loop.run_in_executor(
+                    None, lambda: cls.ytdl.extract_info(url, download=False)
+                )
+            except Exception:
                 return await cls.from_url_with_seek(url, loop=loop, stream=False, seek=seek)
-            else:
-                raise
-
-        if 'entries' in data:
-            data = data['entries'][0]
-
-        filename = data['url'] if stream else cls.ytdl.prepare_filename(data)
+            if "entries" in data:
+                data = data["entries"][0]
+            filename = data["url"]
+        else:
+            data, filename, folder = await loop.run_in_executor(None, cls._download, url)
 
         # clone ffmpeg options and inject -ss
         ffmpeg_opts = dict(cls.ffmpeg_options)
@@ -362,7 +384,14 @@ class YTDLSource(discord.PCMVolumeTransformer):
             # put -ss first for input seeking (fast seek)
             ffmpeg_opts["before_options"] = f"-ss {int(seek)} {before}".strip()
 
-        return cls(discord.FFmpegPCMAudio(filename, **ffmpeg_opts), data=data)
+        try:
+            player = cls(discord.FFmpegPCMAudio(filename, **ffmpeg_opts), data=data)
+        except Exception:
+            if folder is not None:
+                folder.cleanup()
+            raise
+        player._download_folder = folder
+        return player
 
     @classmethod
     async def from_direct_url(cls, direct_url: str, *, data: dict, seek: Optional[int] = None):
@@ -392,22 +421,7 @@ class YTDLSource(discord.PCMVolumeTransformer):
 
     @classmethod
     async def from_url(cls, url, *, loop=None, stream=True):
-        loop = loop or asyncio.get_event_loop()
-
-        try:
-            data = await loop.run_in_executor(None, lambda: cls.ytdl.extract_info(url, download=not stream))
-        except Exception:
-            if stream:
-                # Fallback to downloading if streaming fails
-                return await cls.from_url(url, loop=loop, stream=False)
-            else:
-                raise
-
-        if 'entries' in data:
-            data = data['entries'][0]
-
-        filename = data['url'] if stream else cls.ytdl.prepare_filename(data)
-        return cls(discord.FFmpegPCMAudio(filename, **cls.ffmpeg_options), data=data)
+        return await cls.from_url_with_seek(url, loop=loop, stream=stream)
 
 # ---------- Seek Controls View ----------
 def in_bot_channel(voice, member):
@@ -883,7 +897,11 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
         except Exception as e:
             print(f"Error in after callback: {e}")
 
-    ctx.voice_client.play(player, after=after_playing)
+    try:
+        ctx.voice_client.play(player, after=after_playing)
+    except Exception:
+        player.cleanup()
+        raise
 
     # --- Metadata & state ---
     duration_secs = int(player.data.get('duration', 0) or 0)
