@@ -1,24 +1,25 @@
-
-import discord
-from discord.ext import commands
-import yt_dlp as youtube_dl
-import spotipy
-from spotipy.oauth2 import SpotifyClientCredentials
-from collections import deque, defaultdict
-from discord import Embed
-from discord.ui import Button, View
 import asyncio
 import datetime
-import random
 import json
-import tempfile
+import random
 import re
+import tempfile
 import time
-import aiohttp
-from typing import Optional
-
-import time, os, asyncio
+from collections import defaultdict, deque
 from pathlib import Path
+from typing import Dict, Optional
+from urllib.parse import parse_qs, urlparse
+
+import aiohttp
+import discord
+import spotipy
+import yt_dlp as youtube_dl
+from discord import Embed
+from discord.ext import commands
+from discord.ui import Button, View
+from spotipy.oauth2 import SpotifyClientCredentials
+
+from credentials import DISCORD_BOT_TOKEN, SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET
 
 try:
     import browser_cookie3
@@ -70,8 +71,6 @@ async def periodically_refresh_cookies(interval_seconds: int = 6*3600):
 
 
 HTTP_SESSION: Optional[aiohttp.ClientSession] = None
-from typing import Dict, Optional
-from urllib.parse import urlparse, parse_qs
 
 
 
@@ -111,8 +110,6 @@ async def resolve_title_for_url(url: str) -> str | None:
         cache_title(vid, title)
     return title
 
-# In your main script file
-from credentials import DISCORD_BOT_TOKEN, SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SECRET
 
 # ---------- Fast title cache & resolver ----------
 QUEUE_TITLE_CACHE: Dict[str, str] = {}   # video_id -> title
@@ -230,10 +227,6 @@ RADIO_YTDL_OPTS = {
 }
 radio_ytdl = youtube_dl.YoutubeDL(RADIO_YTDL_OPTS)
 
-# ---------- Spam placeholders (unused) ----------
-spamming_task = None
-spam_target = None
-
 # ---------- Bot ----------
 bot = commands.Bot(command_prefix='!', intents=intents)
 bot.remove_command('help')
@@ -309,9 +302,7 @@ ytdl_format_options = {
     # remove any 'http_headers': {'Cookie': ...}
 }
 
-ytdl = youtube_dl.YoutubeDL(ytdl_format_options)
-
-# A separate yt_dlp instance for playlists (flat, fast, no downloads)
+# Playlist extraction options
 playlist_ytdl_opts = {
     "quiet": True,
     "no_warnings": True,
@@ -322,8 +313,6 @@ playlist_ytdl_opts = {
     "playlistend": 100,
     "default_search": "auto",
 }
-playlist_ytdl = youtube_dl.YoutubeDL(playlist_ytdl_opts)
-
 # ---------- FFmpeg options ----------
 ffmpeg_options = {
     'options': '-vn',
@@ -539,7 +528,7 @@ async def on_ready():
         TITLE_RESOLVE_QUEUE = asyncio.Queue()
         TITLE_RESOLVER_TASK = asyncio.create_task(_title_resolver_worker())
 
-    if HTTP_SESSION is None:  # <-- safe to read now
+    if HTTP_SESSION is None:
         HTTP_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6))
 
     print(f'Logged in as {bot.user.name} (ID: {bot.user.id})')
@@ -608,9 +597,6 @@ async def play(ctx, *, song_name):
         return
 
     if not ctx.voice_client:
-        if ctx.voice_client and ctx.voice_client.is_connecting():
-            await ctx.send("Still connecting to voice. Please wait.")
-            return
         try:
             await ctx.author.voice.channel.connect(reconnect=True)
         except discord.ClientException:
@@ -1152,14 +1138,12 @@ async def queue(ctx):
         end = min(len(items), start + items_per_page)
         return start, end
 
-    async def ensure_titles_for_page(page: int) -> bool:
-        """Resolve titles for this page and convert URL strings -> dicts. Returns True if changed."""
+    async def ensure_titles_for_page(page: int) -> None:
+        """Resolve titles for this page and convert URL strings -> dicts."""
         start, end = page_bounds(page)
-        changed = False
         sem = asyncio.Semaphore(6)  # cap concurrency
 
         async def upgrade(i: int):
-            nonlocal changed
             it = items[i]
             # If already dict with title, nothing to do
             if isinstance(it, dict) and it.get("title") and it.get("url"):
@@ -1177,11 +1161,9 @@ async def queue(ctx):
                 title = await resolve_title_for_url(url)
             if title:
                 items[i] = {"title": title, "url": url}
-                changed = True
 
         await asyncio.gather(*(upgrade(i) for i in range(start, end)))
         # Keep title upgrades local so an old page cannot overwrite the saved queue.
-        return changed
 
     def render_line(idx: int, it) -> str:
         if isinstance(it, dict):
@@ -1378,8 +1360,7 @@ if __name__ == "__main__":
     finally:
         # Clean up the aiohttp session when the bot stops
         if HTTP_SESSION is not None and not HTTP_SESSION.closed:
-            import asyncio as _asyncio
-            _asyncio.run(HTTP_SESSION.close())
+            asyncio.run(HTTP_SESSION.close())
 
 # HOW TO UPDATE LIBRARIES
 # python -m pip install --upgrade pip
