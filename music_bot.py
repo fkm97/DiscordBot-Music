@@ -239,6 +239,7 @@ SEEK_SUPPRESS_AFTER: Dict[int, bool] = {} # suppress after-callback on seek rest
 
 # ---------- Queue ----------
 SONG_QUEUES = defaultdict(deque)  # guild_id -> pending tracks
+PLAYBACK_LOCKS = defaultdict(asyncio.Lock)
 
 # ---------- yt-dlp options ----------
 ytdl_format_options = {
@@ -664,6 +665,14 @@ async def maybe_fill_radio(ctx):
 
 # ---------- Core: play_next ----------
 async def play_next(ctx, resume_data=None, seek_to: int | None = None):
+    async with PLAYBACK_LOCKS[ctx.guild.id]:
+        voice = ctx.voice_client
+        if voice and (voice.is_playing() or voice.is_paused()):
+            return
+        await _play_next_locked(ctx, resume_data, seek_to)
+
+
+async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
     guild_id = ctx.guild.id
     song_queue = SONG_QUEUES[guild_id]
 
