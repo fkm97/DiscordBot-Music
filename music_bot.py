@@ -115,6 +115,7 @@ from credentials import DISCORD_BOT_TOKEN, SPOTIFY_CLIENT_ID, SPOTIFY_CLIENT_SEC
 # ---------- Fast title cache & resolver ----------
 QUEUE_TITLE_CACHE: Dict[str, str] = {}   # video_id -> title
 _TITLE_RESOLVE_INFLIGHT = set()          # video_ids being resolved
+COOKIE_REFRESH_TASK: Optional[asyncio.Task] = None
 TITLE_RESOLVER_TASK = None               # background task handle
 TITLE_RESOLVE_QUEUE: asyncio.Queue       # created in on_ready()
 
@@ -440,7 +441,7 @@ def _is_youtube_playlist(url: str) -> bool:
 # ---------- Bot Events ----------
 @bot.event
 async def on_ready():
-    global TITLE_RESOLVE_QUEUE, TITLE_RESOLVER_TASK, HTTP_SESSION  # <-- add HTTP_SESSION here
+    global TITLE_RESOLVE_QUEUE, TITLE_RESOLVER_TASK, HTTP_SESSION, COOKIE_REFRESH_TASK
 
     if TITLE_RESOLVER_TASK is None:  # if you named it TITLE_RESOLVER_TASK, keep that exact name
         TITLE_RESOLVE_QUEUE = asyncio.Queue()
@@ -459,18 +460,9 @@ async def on_ready():
         print(f'  Voice Channel: {voice_channel.name if voice_channel else "None"}')
     print('------')
 
-    @bot.event
-    async def on_ready():
-        # ... your existing code ...
-
-        # Create/refresh cookies.txt from the local Firefox profile
-        try:
-            export_firefox_cookies_to_txt()
-        except Exception as e:
-            print(f"[cookies] initial export failed: {e}")
-
-        # Background refresher every 6 hours
-        bot.loop.create_task(periodically_refresh_cookies(6*3600))
+    # The refresh loop runs immediately and survives Discord reconnects.
+    if COOKIE_REFRESH_TASK is None or COOKIE_REFRESH_TASK.done():
+        COOKIE_REFRESH_TASK = asyncio.create_task(periodically_refresh_cookies())
 
 
 # ---------- Basic Commands ----------
