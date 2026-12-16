@@ -189,24 +189,50 @@ TITLE_YTDL = youtube_dl.YoutubeDL({
     "cookiefile": "cookies.txt",  # remove if not used
 })
 
+def missing_video_title(item):
+    """Recognize unresolved links, including placeholders in saved queues."""
+    url = item.get("url") if isinstance(item, dict) else item
+    if not isinstance(url, str) or not url.startswith(("http://", "https://")):
+        return None
+    title = item.get("title") if isinstance(item, dict) else None
+    if title and title != url and not title.startswith("YouTube Video (") and not _YT_ID_RE.match(title):
+        return None
+    vid = extract_video_id(url)
+    if vid and (not title or title in (url, vid, f"YouTube Video ({vid})")):
+        return vid
+    return None
+
+
+def queue_title(item):
+    vid = missing_video_title(item)
+    if not vid:
+        return title_of(item)
+    fallback = "Loading title…" if vid in _TITLE_RESOLVE_INFLIGHT else "YouTube track"
+    return QUEUE_TITLE_CACHE.get(vid) or fallback
+
+
 async def _title_resolver_worker():
-    loop = asyncio.get_running_loop()
     while True:
         vid = await TITLE_RESOLVE_QUEUE.get()
         try:
-            url = f"https://www.youtube.com/watch?v={vid}"
-            def _extract():
-                try:
-                    info = TITLE_YTDL.extract_info(url, download=False) or {}
-                    return info.get("title")
-                except Exception:
-                    return None
-            title = await loop.run_in_executor(None, _extract)
-            if title:
-                cache_title(vid, title)
+            title = await resolve_title_for_url(f"https://www.youtube.com/watch?v={vid}")
+            if not title:
+                continue
+            # Resolve by ID against the live queue, even after a shuffle or skip.
+            for gid, queue in list(SONG_QUEUES.items()):
+                changed = False
+                for item in queue:
+                    if isinstance(item, dict) and missing_video_title(item) == vid:
+                        item["title"] = title
+                        changed = True
+                if changed:
+                    await save_queue(gid)
+        except Exception as exc:
+            print(f"Could not resolve title for {vid}: {exc}")
         finally:
             _TITLE_RESOLVE_INFLIGHT.discard(vid)
             TITLE_RESOLVE_QUEUE.task_done()
+
 
 def schedule_title_prefetch(candidate: str):
     """If candidate looks like a YT link/id and not cached, queue it for bg resolution."""
@@ -508,7 +534,7 @@ def make_card(gid, track):
     if state.mode in ("one", "count", "section"):
         next_title = "Repeating this track" if not state.section else "Repeating section"
     elif queue:
-        next_title = title_of(queue[0])
+        next_title = queue_title(queue[0])
     elif state.mode == "queue":
         next_title = "Back to this track"
     else:
@@ -706,7 +732,7 @@ class SeekView(View):
             return
         if action == "queue":
             items = list(SONG_QUEUES[gid])[:10]
-            text = "\n".join(f"{i}. {clean(title_of(it), 65)}" for i, it in enumerate(items, 1))
+            text = "\n".join(f"{i}. {clean(queue_title(it), 65)}" for i, it in enumerate(items, 1))
             await interaction.response.send_message(text or "Queue empty.", ephemeral=True,
                                                     allowed_mentions=discord.AllowedMentions.none())
             return
@@ -751,6 +777,10 @@ async def on_ready():
     if TITLE_RESOLVER_TASK is None:  # if you named it TITLE_RESOLVER_TASK, keep that exact name
         TITLE_RESOLVE_QUEUE = asyncio.Queue()
         TITLE_RESOLVER_TASK = asyncio.create_task(_title_resolver_worker())
+        for queue in SONG_QUEUES.values():
+            for item in queue:
+                if vid := missing_video_title(item):
+                    schedule_title_prefetch(vid)
 
     if HTTP_SESSION is None:
         HTTP_SESSION = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6))
@@ -952,6 +982,11 @@ async def fetch_related_mix_urls(seed_video_id: str, limit: int) -> list[str]:
             continue
         if not str(vid).startswith("http"):
             vid = f"https://www.youtube.com/watch?v={vid}"
+        # Keep titles provided by YouTube Mix before flattening the results to URLs.
+        video_id = extract_video_id(vid)
+        title = (e.get("title") or "").strip()
+        if video_id and title and title not in (vid, video_id, f"YouTube Video ({video_id})"):
+            cache_title(video_id, title)
         out.append(vid)
         if len(out) >= limit:
             break
@@ -990,7 +1025,7 @@ async def maybe_fill_radio(ctx):
         vid = extract_video_id(u)
         if not vid or vid in recent or vid in queued_ids:
             continue
-        title = QUEUE_TITLE_CACHE.get(vid) or f"YouTube Video ({vid})"
+        title = QUEUE_TITLE_CACHE.get(vid)
         song_queue.append({"title": title, "url": u, "requester": "Radio"})
         schedule_title_prefetch(u)  # resolve real title in background
         queued_ids.add(vid)
@@ -1222,7 +1257,7 @@ async def _start_track(ctx, previous, previous_message, resume_data, seek_to):
                     # Use a separate task: the replacement cancels this updater.
                     asyncio.create_task(seek_to_position(a))
                     return
-            signature = (elapsed // 5, len(song_queue), title_of(song_queue[0]) if song_queue else "",
+            signature = (elapsed // 5, len(song_queue), queue_title(song_queue[0]) if song_queue else "",
                          state.volume, state.label, AUTOPLAY_ENABLED[guild_id], track.get("paused_at"))
             if last is not None and last != signature:
                 await refresh_panel(guild_id, track)
@@ -1375,8 +1410,10 @@ async def queue(ctx):
 
         async def upgrade(i: int):
             it = items[i]
-            # If already dict with title, nothing to do
-            if isinstance(it, dict) and it.get("title") and it.get("url"):
+            vid = missing_video_title(it)
+            if vid in _TITLE_RESOLVE_INFLIGHT:
+                return
+            if isinstance(it, dict) and it.get("title") and not vid:
                 return
             url = None
             if isinstance(it, dict):
@@ -1390,20 +1427,19 @@ async def queue(ctx):
             async with sem:
                 title = await resolve_title_for_url(url)
             if title:
-                items[i] = {"title": title, "url": url}
+                items[i] = dict(it, title=title) if isinstance(it, dict) else {"title": title, "url": url}
 
         await asyncio.gather(*(upgrade(i) for i in range(start, end)))
         # Keep title upgrades local so an old page cannot overwrite the saved queue.
 
     def render_line(idx: int, it) -> str:
         if isinstance(it, dict):
-            title = it.get("title") or "Unknown"
+            title = queue_title(it)
             url = it.get("url")
             return f"{idx}. {title} — <{url}>" if url and url.startswith("http") else f"{idx}. {title}"
         s = str(it)
         if s.startswith(("http://", "https://")):
-            vid = extract_video_id(s)
-            title = QUEUE_TITLE_CACHE.get(vid) or f"YouTube Video ({vid})"
+            title = queue_title(s)
             return f"{idx}. {title} — <{s}>"
         return f"{idx}. {s}"
 

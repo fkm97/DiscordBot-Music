@@ -257,3 +257,61 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("playback_id", track)
         self.assertEqual(self.app.SESSIONS[1].mode, "off")
         self.assertIsNone(self.ctx.send.return_value.edit.call_args.kwargs["view"])
+
+    async def test_radio_keeps_mix_titles_without_extra_lookups(self):
+        app = self.app
+        app.AUTOPLAY_ENABLED[1] = True
+        app.CURRENT_TRACK[1] = {"data": {"id": "abcdefghijk"}}
+        app.radio_ytdl.extract_info.return_value = {"entries": [
+            {"id": "7CUTnOq-jOw", "title": "Example Artist - Track One"},
+            {"url": "https://youtu.be/A_M-v_qsIJI", "title": "Track Two"},
+        ]}
+        app.TITLE_RESOLVE_QUEUE = asyncio.Queue()
+        await app.maybe_fill_radio(self.ctx)
+        self.assertEqual([app.queue_title(x) for x in self.queue],
+                         ["Example Artist - Track One", "Track Two"])
+        self.assertTrue(app.TITLE_RESOLVE_QUEUE.empty())
+
+    async def test_restored_radio_placeholder_is_repaired_and_saved(self):
+        app = self.app
+        vid = "7CUTnOq-jOw"
+        item = {"title": f"YouTube Video ({vid})", "url": f"https://youtu.be/{vid}",
+                "requester": "Radio", "duration": 210}
+        self.queue.append(item)
+        app.SONG_QUEUES[2].append(dict(item, title="Custom title"))
+        app.export_firefox_cookies_to_txt = Mock(return_value="mock")
+        app.resolve_title_for_url = AsyncMock(return_value="Resolved song")
+        await app.on_ready()
+        try:
+            await asyncio.wait_for(app.TITLE_RESOLVE_QUEUE.join(), timeout=2)
+            app.resolve_title_for_url.assert_awaited_once()
+            self.assertEqual(app.queue_title(item), "Resolved song")
+            self.assertEqual(app.SONG_QUEUES[2][0]["title"], "Custom title")
+            app.SONG_QUEUES.clear()
+            app.restore_queues()
+            self.assertEqual(app.SONG_QUEUES[1][0], dict(item, title="Resolved song"))
+        finally:
+            tasks = [app.COOKIE_REFRESH_TASK, app.TITLE_RESOLVER_TASK]
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def test_missing_radio_title_uses_fallback_and_cache(self):
+        app = self.app
+        vid = "7CUTnOq-jOw"
+        app.AUTOPLAY_ENABLED[1] = True
+        app.CURRENT_TRACK[1] = {"data": {"id": "abcdefghijk"}}
+        app.radio_ytdl.extract_info.return_value = {"entries": [{"id": vid}]}
+        app.TITLE_RESOLVE_QUEUE = asyncio.Queue()
+        app.resolve_title_for_url = AsyncMock(return_value=None)
+        await app.maybe_fill_radio(self.ctx)
+        self.assertEqual(app.queue_title(self.queue[0]), "Loading title…")
+        worker = asyncio.create_task(app._title_resolver_worker())
+        try:
+            await asyncio.wait_for(app.TITLE_RESOLVE_QUEUE.join(), timeout=2)
+            self.assertEqual(app.queue_title(self.queue[0]), "YouTube track")
+            app.cache_title(vid, "Found later")
+            self.assertEqual(app.queue_title(self.queue[0]), "Found later")
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
