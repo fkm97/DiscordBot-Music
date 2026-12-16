@@ -959,17 +959,24 @@ async def spotify(ctx, *, url: str):
 
     try:
         results = await asyncio.to_thread(sp.playlist_tracks, playlist_id)
-        added = 0
-        for item in results['items']:
-            track = item['track']
-            if not track:
-                continue
-            track_name = track.get('name') or "Unknown"
-            artist_names = ", ".join(a['name'] for a in track.get('artists', []) if a and a.get('name'))
-            # Text search query; not a URL
-            song_info = f"{track_name} by {artist_names} audio".strip()
-            song_queue.append(song_info)
-            added += 1
+        pending = []
+        while results:
+            for item in results.get("items") or []:
+                track = (item or {}).get("track")
+                if not track:
+                    continue
+                name = track.get("name") or "Unknown"
+                artists = ", ".join(
+                    a["name"] for a in track.get("artists") or [] if a and a.get("name")
+                )
+                pending.append(f"{name} by {artists} audio")
+
+            if not results.get("next"):
+                break
+            results = await asyncio.to_thread(sp.next, results)
+
+        song_queue.extend(pending)
+        added = len(pending)
         await ctx.send(f"🎵 Added **{added}** tracks from Spotify playlist `{playlist_id}` to the queue.")
     except spotipy.exceptions.SpotifyException as e:
         await ctx.send(f"An error occurred while processing the Spotify playlist: {e}")
