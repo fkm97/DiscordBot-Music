@@ -1,4 +1,9 @@
 credentials.py
+/cookies.txt
+
+# Python bytecode
+__pycache__/
+*.pyc
 
 # PyInstaller output
 /build/
