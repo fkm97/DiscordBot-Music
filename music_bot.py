@@ -1,5 +1,4 @@
 import asyncio
-import datetime
 import json
 import os
 import random
@@ -39,6 +38,8 @@ def update_startup_packages():
 if __name__ == "__main__":
     update_startup_packages()
 
+
+from player_state import Session, pause_clock, position, seconds, stamp, title_of
 
 import aiohttp
 import discord
@@ -223,11 +224,6 @@ def _youtube_expire_ts(url: str):
         return int(exp) if exp else None
     except Exception:
         return None
-
-def fmt_ts(total_seconds: int) -> str:
-    total_seconds = max(0, int(total_seconds))
-    m, s = divmod(total_seconds, 60)
-    return f"{m}:{s:02d}"
 
 # ---------- Discord Intents ----------
 intents = discord.Intents.default()
@@ -453,6 +449,7 @@ async def check_voice_command(ctx):
     controls = {
         "play", "start", "leave", "skip", "skip_command", "autoplay",
         "remove", "shift", "shuffle", "clear", "spotify", "ytplaylist",
+        "volume", "loop", "previous", "replay", "pause", "resume", "history",
     }
     if not ctx.command or ctx.command.name not in controls:
         return True
@@ -464,90 +461,287 @@ async def check_voice_command(ctx):
     return False
 
 
-class SeekView(View):
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if self.is_finished():
-            await interaction.response.send_message("This track has ended.", ephemeral=True)
-            return False
-        if in_bot_channel(self.ctx.voice_client, interaction.user):
-            return True
-        await interaction.response.send_message(
-            "Join my voice channel to use these controls.", ephemeral=True
-        )
-        return False
+SESSIONS = defaultdict(Session)
+PANEL_LOCKS = defaultdict(asyncio.Lock)
 
-    def __init__(self, ctx, *, duration_secs: int, get_elapsed, do_seek):
-        """
-        get_elapsed(): () -> int   current elapsed seconds
-        do_seek(target_seconds: int): coroutine to perform the seek
-        """
+
+def requester(user):
+    return str(getattr(user, "display_name", "Listener"))[:48]
+
+
+def clean(value, size=80):
+    return discord.utils.escape_markdown(" ".join(str(value).split())[:size])
+
+
+def active(voice):
+    return voice and (voice.is_playing() or voice.is_paused())
+
+
+def make_card(gid, track):
+    state = SESSIONS[gid]
+    queue = SONG_QUEUES[gid]
+    data = track["data"]
+    title = track["item"]["title"]
+    artist = data.get("artist") or data.get("uploader") or data.get("channel")
+    if data.get("track") and data.get("artist"):
+        title = data["track"]
+    elif match := re.match(r"(.+?)\s+[-–—]\s+(.+)", title):
+        artist, title = match.groups()
+    paused = track.get("paused_at") is not None
+    elapsed, duration = position(track), track["duration"]
+    if duration:
+        n = min(15, int(elapsed * 16 / duration))
+        bar = "━" * n + "●" + "─" * (15 - n)
+        progress = f"`{stamp(elapsed)}`  {bar}  `{stamp(duration)}`"
+    else:
+        progress = f"`{stamp(elapsed)}`  ·  Live / unknown duration"
+    card = Embed(title=clean(title, 120), url=data.get("webpage_url") or None,
+                 description=f"{clean(artist or 'Unknown artist')}\n\n{progress}",
+                 color=0xF1B857 if paused else 0x32D5BB)
+    status = "PAUSED" if paused else "NOW PLAYING"
+    card.set_author(name=f"TAHITI TUNES   /   {status}")
+    if data.get("thumbnail"):
+        card.set_thumbnail(url=data["thumbnail"])
+    card.add_field(name="Volume", value=f"{state.volume}%")
+    card.add_field(name="Repeat", value=state.label)
+    card.add_field(name="Radio", value="On" if AUTOPLAY_ENABLED[gid] else "Off")
+    if state.mode in ("one", "count", "section"):
+        next_title = "Repeating this track" if not state.section else "Repeating section"
+    elif queue:
+        next_title = title_of(queue[0])
+    elif state.mode == "queue":
+        next_title = "Back to this track"
+    else:
+        next_title = "YouTube Mix" if AUTOPLAY_ENABLED[gid] else "Queue empty"
+    count = len(queue)
+    summary = f"Up next   ·   {count} queued"
+    if queue and all(isinstance(it, dict) and it.get("duration") for it in queue):
+        summary += "   ·   " + stamp(sum(it["duration"] for it in queue))
+    card.add_field(name=summary, value=clean(next_title, 96), inline=False)
+    card.set_footer(text="Requested by " + track["item"]["requester"])
+    return card
+
+
+async def refresh_panel(gid, track):
+    async with PANEL_LOCKS[gid]:
+        if CURRENT_TRACK.get(gid) is not track or not track.get("view"):
+            return
+        view = track["view"]
+        view.sync()
+        try:
+            await track["controls_message"].edit(embed=make_card(gid, track), view=view)
+        except discord.NotFound:
+            view.stop()
+            track.pop("view", None)
+        except discord.HTTPException:
+            pass
+
+
+def pause_player(voice, track, paused):
+    if not active(voice) or not track or not track.get("playback_id"):
+        return "Nothing is playing."
+    if paused and voice.is_playing():
+        voice.pause()
+    elif not paused and voice.is_paused():
+        voice.resume()
+    pause_clock(track, paused)
+    return "Paused." if paused else "Resumed."
+
+
+def set_volume(gid, value):
+    value = max(0, min(100, value))
+    SESSIONS[gid].volume = value
+    source = CURRENT_TRACK.get(gid, {}).get("source")
+    if source is not None:
+        source.volume = value / 100
+
+
+def skip_current(ctx):
+    if active(ctx.voice_client) and CURRENT_TRACK.get(ctx.guild.id, {}).get("playback_id"):
+        CURRENT_TRACK[ctx.guild.id]["skipped"] = True
+        ctx.voice_client.stop()
+        return True
+    return False
+
+
+async def replay_item(ctx, item, user):
+    gid = ctx.guild.id
+    if not getattr(user, "voice", None) or not user.voice.channel:
+        return "Join a voice channel first."
+    if ctx.voice_client and not in_bot_channel(ctx.voice_client, user):
+        return "Join my voice channel first."
+    if not ctx.voice_client:
+        await user.voice.channel.connect(reconnect=True)
+    SONG_QUEUES[gid].appendleft(dict(item, requester=requester(user)))
+    if not skip_current(ctx):
+        await play_next(ctx)
+    await save_queue(gid)
+    return "Replaying " + clean(title_of(item))
+
+
+def history_view(ctx, limit):
+    items = list(SESSIONS[ctx.guild.id].history)[:limit]
+    if not items:
+        return "No tracks have played this session.", None
+    view = View(timeout=90)
+    options = [
+        discord.SelectOption(label=title_of(item)[:95], value=str(i),
+                             description=f"{stamp(item['duration'])} · {item['requester']}"[:100])
+        for i, item in enumerate(items)
+    ]
+    select = discord.ui.Select(placeholder="Replay a recent track", options=options)
+
+    async def choose(interaction):
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        result = await replay_item(ctx, items[int(interaction.data["values"][0])], interaction.user)
+        await interaction.followup.send(result, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
+    select.callback = choose
+    view.add_item(select)
+    lines = [f"{i}. {clean(title_of(item), 48)}" for i, item in enumerate(items, 1)]
+    return ("**Recently played**\n" + "\n".join(lines))[:1950], view
+
+
+class SeekView(View):
+    def __init__(self, ctx, *, duration_secs, get_elapsed, do_seek):
         super().__init__(timeout=None)
         self.ctx = ctx
-        self.duration = max(1, int(duration_secs))
+        self.gid = ctx.guild.id
+        self.duration = duration_secs
         self.get_elapsed = get_elapsed
         self.do_seek = do_seek
+        self.expanded = False
+        self.sync()
 
-        # Build a percentage dropdown (0%..100% every 10%)
-        options = []
-        for pct in range(0, 101, 10):
-            sec = int(self.duration * pct / 100)
-            label = f"{pct}% ({fmt_ts(sec)})"
-            options.append(discord.SelectOption(label=label, value=str(sec)))
-        self.jump_select = discord.ui.Select(placeholder="Jump to…", min_values=1, max_values=1, options=options)
-        async def on_select(interaction: discord.Interaction):
-            target = int(self.jump_select.values[0])
-            await interaction.response.defer()  # acknowledge quickly
-            await self.do_seek(target)
-        self.jump_select.callback = on_select
-        self.add_item(self.jump_select)
+    async def interaction_check(self, interaction):
+        track = CURRENT_TRACK.get(self.gid, {})
+        if self.is_finished() or track.get("view") is not self or not track.get("playback_id"):
+            await interaction.response.send_message("This player has changed.", ephemeral=True)
+            return False
+        if not in_bot_channel(self.ctx.voice_client, interaction.user):
+            await interaction.response.send_message("Join my voice channel first.", ephemeral=True)
+            return False
+        return True
 
-    # --- Buttons row: quick scrubs ---
-    @discord.ui.button(label="−10s", style=discord.ButtonStyle.secondary)
-    async def back10(self, interaction: discord.Interaction, button: Button):
+    def sync(self):
+        track = CURRENT_TRACK[self.gid]
+        state = SESSIONS[self.gid]
+        paused = track.get("paused_at") is not None
+        radio = AUTOPLAY_ENABLED[self.gid]
+        style = discord.ButtonStyle
+        if self.children:
+            self.pause_button.label = "Resume" if paused else "Pause"
+            self.repeat_button.style = style.primary if state.mode != "off" else style.secondary
+            self.radio_button.style = style.success if radio else style.secondary
+            self.down.disabled = state.volume == 0
+            self.up.disabled = state.volume == 100
+            return
+
+        def add(label, action, row, color=style.secondary, disabled=False):
+            button = Button(label=label, row=row, style=color, disabled=disabled)
+
+            async def click(interaction):
+                await self.act(interaction, action)
+
+            button.callback = click
+            self.add_item(button)
+            return button
+
+        add("Previous", "previous", 0, disabled=len(state.history) < 2)
+        self.pause_button = add("Resume" if paused else "Pause", "pause", 0, style.primary)
+        add("Skip", "skip", 0)
+        add("Seek" if not self.expanded else "Close", "seek", 0, disabled=not self.duration)
+        self.down = add("Vol −", "down", 1, disabled=state.volume == 0)
+        self.up = add("Vol +", "up", 1, disabled=state.volume == 100)
+        self.repeat_button = add("Loop", "loop", 1, style.primary if state.mode != "off" else style.secondary)
+        self.radio_button = add("Radio", "radio", 1, style.success if radio else style.secondary)
+        add("Shuffle", "shuffle", 2)
+        add("Queue", "queue", 2)
+        add("History", "history", 2)
+        if self.expanded:
+            for step in (-10, -5, 5, 10):
+                add(f"{step:+}s", step, 3)
+            add("Time", "time", 3, style.primary)
+            select = discord.ui.Select(row=4, placeholder="Jump to a percentage", options=[
+                discord.SelectOption(label=f"{i}% · {stamp(self.duration * i // 100)}", value=str(i))
+                for i in range(0, 101, 10)
+            ])
+
+            async def jump(interaction):
+                await interaction.response.defer()
+                await self.do_seek(self.duration * int(interaction.data["values"][0]) // 100)
+
+            select.callback = jump
+            self.add_item(select)
+
+    async def act(self, interaction, action):
+        gid = self.gid
+        state, track = SESSIONS[gid], CURRENT_TRACK[gid]
+        if action == "time":
+            parent = self
+
+            class Jump(discord.ui.Modal, title="Jump to time"):
+                target = discord.ui.TextInput(label="Seconds, mm:ss or hh:mm:ss", max_length=10)
+
+                async def on_submit(self, modal_interaction):
+                    if not await parent.interaction_check(modal_interaction):
+                        return
+                    try:
+                        target = seconds(self.target.value)
+                    except ValueError as exc:
+                        await modal_interaction.response.send_message(str(exc), ephemeral=True)
+                        return
+                    await modal_interaction.response.defer()
+                    await parent.do_seek(target)
+
+            await interaction.response.send_modal(Jump())
+            return
+        if action == "history":
+            text, view = history_view(self.ctx, 10)
+            if view is None:
+                await interaction.response.send_message(text, ephemeral=True)
+            else:
+                await interaction.response.send_message(text, ephemeral=True, view=view,
+                                                        allowed_mentions=discord.AllowedMentions.none())
+            return
+        if action == "queue":
+            items = list(SONG_QUEUES[gid])[:10]
+            text = "\n".join(f"{i}. {clean(title_of(it), 65)}" for i, it in enumerate(items, 1))
+            await interaction.response.send_message(text or "Queue empty.", ephemeral=True,
+                                                    allowed_mentions=discord.AllowedMentions.none())
+            return
+
         await interaction.response.defer()
-        cur = self.get_elapsed()
-        await self.do_seek(max(0, cur - 10))
+        if self.is_finished() or CURRENT_TRACK.get(gid) is not track or not track.get("playback_id"):
+            return
+        if isinstance(action, int):
+            await self.do_seek(self.get_elapsed() + action)
+            return
+        if action == "previous":
+            if len(state.history) > 1:
+                await replay_item(self.ctx, state.history[1], interaction.user)
+            return
+        if action == "skip":
+            skip_current(self.ctx)
+            return
+        if action == "pause":
+            pause_player(self.ctx.voice_client, track, self.ctx.voice_client.is_playing())
+        elif action in ("down", "up"):
+            set_volume(gid, state.volume + (10 if action == "up" else -10))
+        elif action == "loop":
+            state.set_loop({"off": "one", "one": "queue"}.get(state.mode, "off"))
+        elif action == "radio":
+            AUTOPLAY_ENABLED[gid] = not AUTOPLAY_ENABLED[gid]
+            if AUTOPLAY_ENABLED[gid] and not SONG_QUEUES[gid]:
+                await maybe_fill_radio(self.ctx)
+        elif action == "shuffle":
+            random.shuffle(SONG_QUEUES[gid])
+            await save_queue(gid)
+        elif action == "seek":
+            self.expanded = not self.expanded
+            self.clear_items()
+        await refresh_panel(gid, track)
 
-    @discord.ui.button(label="−5s", style=discord.ButtonStyle.secondary)
-    async def back5(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.defer()
-        cur = self.get_elapsed()
-        await self.do_seek(max(0, cur - 5))
-
-    @discord.ui.button(label="+5s", style=discord.ButtonStyle.secondary)
-    async def fwd5(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.defer()
-        cur = self.get_elapsed()
-        await self.do_seek(min(self.duration - 1, cur + 5))
-
-    @discord.ui.button(label="+10s", style=discord.ButtonStyle.secondary)
-    async def fwd10(self, interaction: discord.Interaction, button: Button):
-        await interaction.response.defer()
-        cur = self.get_elapsed()
-        await self.do_seek(min(self.duration - 1, cur + 10))
-
-    # --- Optional: a simple "Jump to mm:ss" modal for precision ---
-    @discord.ui.button(label="Jump to mm:ss", style=discord.ButtonStyle.primary)
-    async def jump_modal(self, interaction: discord.Interaction, button: Button):
-        class JumpModal(discord.ui.Modal, title="Jump to time (mm:ss)"):
-            t = discord.ui.TextInput(label="Time", placeholder="e.g., 1:23", required=True, max_length=8)
-            async def on_submit(self, modal_interaction: discord.Interaction):
-                if not await self_parent.interaction_check(modal_interaction):
-                    return
-                text = str(self.t.value).strip()
-                try:
-                    if ":" in text:
-                        m, s = text.split(":")
-                        target = int(m) * 60 + int(s)
-                    else:
-                        target = int(text)
-                except Exception:
-                    await modal_interaction.response.send_message("Invalid time. Use mm:ss or seconds.", ephemeral=True)
-                    return
-                await modal_interaction.response.defer()
-                await interaction.client.loop.create_task(self_parent.do_seek(max(0, min(target, self_parent.duration - 1))))
-        self_parent = self
-        await interaction.response.send_modal(JumpModal())
 
 # ---------- Bot Events ----------
 @bot.event
@@ -590,14 +784,22 @@ async def join(ctx):
     except discord.ClientException as e:
         await ctx.send(f"An error occurred: {e}")
 
-async def retire_controls(track):
+async def retire_controls(track, *, reuse=False):
+    task = track.pop("progress_task", None)
+    if task and task is not asyncio.current_task():
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
     view = track.pop("view", None)
     if view is not None:
         view.stop()
+    if reuse:
+        return
     message = track.pop("controls_message", None)
     if message is not None:
         try:
-            await message.edit(view=None)
+            ended = Embed(title=title_of(track["item"])[:200], color=0x697585,
+                          description="Playback ended · Use !play or !history")
+            await message.edit(embed=ended, view=None)
         except discord.HTTPException:
             pass
 
@@ -611,9 +813,7 @@ async def leave(ctx):
         if voice:
             track = CURRENT_TRACK.get(guild_id, {})
             track.pop("playback_id", None)
-            task = track.pop("progress_task", None)
-            if task is not None:
-                task.cancel()
+            SESSIONS[guild_id].set_loop("off")
             await voice.disconnect()
             await retire_controls(track)
     await ctx.send("Left the voice channel." if voice else "I am not in a voice channel.")
@@ -642,19 +842,21 @@ async def play(ctx, *, song_name):
     if str(song_name).strip().startswith(("http://", "https://")):
         url = song_name.strip()
         title = await resolve_title_for_url(url) or url
-        song_queue.append({"title": title, "url": url})
+        song_queue.append({"title": title, "url": url, "requester": requester(ctx.author)})
         await save_queue(ctx.guild.id)
-        await ctx.send(f"Added **{title}** to the queue.")
+        if active(ctx.voice_client):
+            await ctx.send(f"Queued **{clean(title)}**.", allowed_mentions=discord.AllowedMentions.none())
     else:
         # Text search fallback
         song_query = song_name + " audio"
-        song_queue.append(song_query)
+        song_queue.append({"url": song_query, "title": song_name, "requester": requester(ctx.author)})
         await save_queue(ctx.guild.id)
         schedule_title_prefetch(song_query)
-        await ctx.send(f"Added {song_name} to the queue.")
+        if active(ctx.voice_client):
+            await ctx.send(f"Queued **{clean(song_name)}**.", allowed_mentions=discord.AllowedMentions.none())
 
-    if not ctx.voice_client.is_playing():
-        await start.invoke(ctx)
+    if not active(ctx.voice_client):
+        await play_next(ctx)
 
 
 @bot.command()
@@ -670,7 +872,7 @@ async def remove(ctx, index: int):
         song_queue.clear()
         song_queue.extend(song_list)
         await save_queue(ctx.guild.id)
-        await ctx.send(f"Removed {removed_song} from the queue.")
+        await ctx.send(f"Removed {clean(title_of(removed_song))} from the queue.", allowed_mentions=discord.AllowedMentions.none())
     except IndexError:
         await ctx.send("Could not find a song with that index.")
     except ValueError:
@@ -690,7 +892,7 @@ async def shift(ctx, index: int):
         song_queue.clear()
         song_queue.extend(song_list)
         await save_queue(ctx.guild.id)
-        await ctx.send(f"Shifted {song} to the top of the queue.")
+        await ctx.send(f"Shifted {clean(title_of(song))} to the top of the queue.", allowed_mentions=discord.AllowedMentions.none())
     except IndexError:
         await ctx.send("Could not find a song at that queue position.")
     except ValueError:
@@ -717,7 +919,7 @@ async def start(ctx):
     """Starts the bot, Use if not starting"""
     if not ctx.voice_client:
         await join.invoke(ctx)
-    if not ctx.voice_client.is_playing():
+    if ctx.voice_client and not active(ctx.voice_client):
         await play_next(ctx)
 
 @bot.command()
@@ -789,7 +991,7 @@ async def maybe_fill_radio(ctx):
         if not vid or vid in recent or vid in queued_ids:
             continue
         title = QUEUE_TITLE_CACHE.get(vid) or f"YouTube Video ({vid})"
-        song_queue.append({"title": title, "url": u})
+        song_queue.append({"title": title, "url": u, "requester": "Radio"})
         schedule_title_prefetch(u)  # resolve real title in background
         queued_ids.add(vid)
         added += 1
@@ -802,7 +1004,7 @@ async def maybe_fill_radio(ctx):
 
 
 # ---------- Core: play_next ----------
-async def play_next(ctx, resume_data=None, seek_to: int | None = None, *, finished_id=None):
+async def play_next(ctx, resume_data=None, seek_to: int | None = None, *, finished_id=None, failed=False):
     guild_id = ctx.guild.id
     async with PLAYBACK_LOCKS[guild_id]:
         voice = ctx.voice_client
@@ -813,6 +1015,15 @@ async def play_next(ctx, resume_data=None, seek_to: int | None = None, *, finish
             if not voice or not voice.is_connected():
                 await retire_controls(CURRENT_TRACK[guild_id])
                 return
+            track = CURRENT_TRACK[guild_id]
+            track.pop("playback_id", None)
+            state = SESSIONS[guild_id]
+            if state.section and not failed and not track.get("skipped"):
+                await _play_next_locked(ctx, {"reextract_url": track["reextract_url"]}, state.section[0])
+                return
+            if state.finish(track["item"], SONG_QUEUES[guild_id],
+                            failed or track.get("skipped", False)):
+                await save_queue(guild_id)
         if voice and (voice.is_playing() or voice.is_paused()):
             return
         await _play_next_locked(ctx, resume_data, seek_to)
@@ -820,17 +1031,29 @@ async def play_next(ctx, resume_data=None, seek_to: int | None = None, *, finish
 
 async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
     guild_id = ctx.guild.id
+    state = SESSIONS[guild_id]
+    previous = CURRENT_TRACK.get(guild_id, {})
+    previous_message = previous.get("controls_message")
+    if previous_message and getattr(previous_message, "channel", ctx.channel) != ctx.channel:
+        previous_message = None
+    await retire_controls(previous, reuse=previous_message is not None)
+    try:
+        await _start_track(ctx, previous, previous_message, resume_data, seek_to)
+    finally:
+        if CURRENT_TRACK.get(guild_id) is previous:
+            # An empty queue or failed load must not leave a dead control panel.
+            previous.pop("playback_id", None)
+            if state.mode != "queue":
+                state.set_loop("off")
+            await retire_controls(previous)
+        else:
+            previous.pop("controls_message", None)
+
+
+async def _start_track(ctx, previous, previous_message, resume_data, seek_to):
+    guild_id = ctx.guild.id
     song_queue = SONG_QUEUES[guild_id]
-
-    previous_task = CURRENT_TRACK.get(guild_id, {}).pop("progress_task", None)
-    if previous_task is not None:
-        previous_task.cancel()
-        await asyncio.gather(previous_task, return_exceptions=True)
-
-    await retire_controls(CURRENT_TRACK.get(guild_id, {}))
-
-    # Previous Now Playing message (keep for seek edits, replace on new song)
-    prev_msg_id = CURRENT_TRACK.get(guild_id, {}).get("message_id")
+    state = SESSIONS[guild_id]
 
     # Ensure voice connection
     if ctx.voice_client is None or not ctx.voice_client.is_connected():
@@ -851,7 +1074,8 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
             except Exception:
                 pass
         if len(song_queue) == 0:
-            await ctx.send("The queue is empty.")
+            if not previous_message:
+                await ctx.send("The queue is empty.")
             return
         while song_queue:
             item = song_queue.popleft()
@@ -869,6 +1093,8 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
 
             if player:
                 break
+            if state.mode != "queue":
+                state.set_loop("off")
 
             try:
                 await ctx.send(
@@ -916,13 +1142,14 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
         if error:
             print(f"Playback error: {error}")
         fut = asyncio.run_coroutine_threadsafe(
-            play_next(ctx, finished_id=playback_id), bot.loop
+            play_next(ctx, finished_id=playback_id, failed=error is not None), bot.loop
         )
         try:
             fut.result()
         except Exception as e:
             print(f"Error in after callback: {e}")
 
+    player.volume = state.volume / 100
     try:
         ctx.voice_client.play(player, after=after_playing)
     except Exception:
@@ -930,176 +1157,147 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
         raise
 
     # --- Metadata & state ---
-    duration_secs = int(player.data.get('duration', 0) or 0)
-    title = (player.title or provided_title or "Unknown")
-    web = player.data.get('webpage_url', '')
-    thumb = player.data.get('thumbnail')
-
-    # Cache direct URL for instant future seeks
+    duration = int(player.data.get("duration") or 0)
+    title = player.title or provided_title or "Unknown"
+    web = player.data.get("webpage_url") or song
     direct_url = player.data.get("url")
-    CURRENT_TRACK[guild_id] = {
-        "playback_id": playback_id,
-        "query": song,
-        "data": player.data,
-        "duration": duration_secs,
-        "started_at": datetime.datetime.utcnow(),
-        "base_seek": int(seek_to or 0),
-        "message_id": prev_msg_id,       # will be replaced if new message is sent
-        "reextract_url": web or song,
-        "direct_url": direct_url,
+    if is_seek_resume:
+        current_item = previous["item"]
+    else:
+        by = item.get("requester") if isinstance(item, dict) else None
+        current_item = {"title": title, "url": web, "duration": duration,
+                        "requester": by or "Listener"}
+        state.history.appendleft(current_item)
+        if player.data.get("id"):
+            RECENT_TRACK_IDS[guild_id].append(player.data["id"])
+
+    track = CURRENT_TRACK[guild_id] = {
+        "playback_id": playback_id, "item": current_item, "source": player,
+        "query": song, "data": player.data, "duration": duration,
+        "clock": time.monotonic(), "base_seek": int(seek_to or 0),
+        "reextract_url": web, "direct_url": direct_url,
         "expires_at": _youtube_expire_ts(direct_url) if direct_url else None,
     }
+    if is_seek_resume and (resume_data or {}).get("paused"):
+        ctx.voice_client.pause()
+        pause_clock(track, True)
 
-    # Track recent video ids for autoplay de-dup
-    vid_id = (player.data or {}).get("id")
-    if vid_id:
-        RECENT_TRACK_IDS[guild_id].append(vid_id)
-
-    # --- Embed & controls ---
-    duration_str = fmt_ts(duration_secs) if duration_secs else "?:??"
-    embed = Embed(
-        title="Now Playing",
-        description=f"[{title}]({web})" if web else title,
-        color=discord.Color.blue()
-    )
-    init_elapsed = CURRENT_TRACK[guild_id]['base_seek']
-    bar20 = 0 if not duration_secs else int(20 * (init_elapsed / duration_secs))
-    progress_bar = "▰" * bar20 + "▱" * (20 - bar20)
-    embed.add_field(name="Duration", value=f"{progress_bar} {fmt_ts(init_elapsed)} / {duration_str}")
-    if thumb:
-        embed.set_thumbnail(url=thumb)
-
-    # Skip button
-    skip_button = Button(label="Skip", style=discord.ButtonStyle.red)
-    async def skip_button_callback(interaction):
-        if ctx.voice_client and ctx.voice_client.is_playing():
-            await interaction.response.defer()
+    async def seek_to_position(target):
+        async with PLAYBACK_LOCKS[guild_id]:
+            if (CURRENT_TRACK.get(guild_id) is not track or not track.get("playback_id")
+                    or not active(ctx.voice_client) or not duration):
+                return
+            target = max(0, min(int(target), duration - 1))
+            if state.section and not state.section[0] <= target < state.section[1]:
+                state.set_loop("off")
+            payload = {"reextract_url": web, "paused": ctx.voice_client.is_paused()}
+            if direct_url and time.time() < (track.get("expires_at") or 0) - 15:
+                payload["cached_direct_url"] = direct_url
+            track.pop("playback_id", None)
             ctx.voice_client.stop()
-    skip_button.callback = skip_button_callback
+            await _play_next_locked(ctx, payload, target)
 
-    # Elapsed getter
-    def get_elapsed() -> int:
-        ct = CURRENT_TRACK.get(guild_id) or {}
-        st = ct.get("started_at", datetime.datetime.utcnow())
-        base = int(ct.get("base_seek", 0))
-        return min(duration_secs or 0, base + int((datetime.datetime.utcnow() - st).total_seconds()))
-
-    # Seek action (prefer cached direct URL)
-    async def do_seek(target_seconds: int):
-        if not ctx.voice_client or not ctx.voice_client.is_playing():
-            return
-        if duration_secs:
-            target_seconds = max(0, min(target_seconds, max(0, duration_secs - 1)))
-        else:
-            target_seconds = max(0, int(target_seconds))
-
-        CURRENT_TRACK[guild_id].pop("playback_id", None)
-        ctx.voice_client.stop()
-
-        ct = CURRENT_TRACK.get(guild_id) or {}
-        du = ct.get("direct_url")
-        exp = ct.get("expires_at") or 0
-        cached_direct = du if (du and time.time() < exp - 15) else None
-
-        resume_payload = {
-            "reextract_url": ct.get("reextract_url"),
-            "webpage_url": (ct.get("data") or {}).get("webpage_url"),
-            "query": ct.get("query"),
-            "cached_direct_url": cached_direct,
-        }
-        await play_next(ctx, resume_data=resume_payload, seek_to=target_seconds)
-
-    # Build the seek view and add Skip
-    seek_view = SeekView(ctx, duration_secs=duration_secs or 1, get_elapsed=get_elapsed, do_seek=do_seek)
-    seek_view.add_item(skip_button)
-
-    # --- Autoplay toggle button (NEW) ---
-    def _apply_autoplay_button_state(btn: Button):
-        on = AUTOPLAY_ENABLED[guild_id]
-        btn.label = f"Autoplay: {'ON' if on else 'OFF'}"
-        btn.style = discord.ButtonStyle.success if on else discord.ButtonStyle.secondary
-
-    autoplay_button = Button()
-    _apply_autoplay_button_state(autoplay_button)
-
-    async def autoplay_toggle_callback(interaction: discord.Interaction):
-        AUTOPLAY_ENABLED[guild_id] = not AUTOPLAY_ENABLED[guild_id]
-        _apply_autoplay_button_state(autoplay_button)
-        # Update the message in place (keep same embed)
-        await interaction.response.edit_message(embed=embed, view=seek_view)
-        # Optional ephemeral confirmation
+    track["seek"] = seek_to_position
+    view = SeekView(ctx, duration_secs=duration, get_elapsed=lambda: position(track),
+                    do_seek=seek_to_position)
+    card = make_card(guild_id, track)
+    message = None
+    if previous_message is not None:
         try:
-            await interaction.followup.send(
-                f"Autoplay is now **{'ON' if AUTOPLAY_ENABLED[guild_id] else 'OFF'}**.",
-                ephemeral=True
-            )
-        except Exception:
+            await previous_message.edit(content=None, embed=card, view=view)
+            message = previous_message
+        except discord.HTTPException:
             pass
+    if message is None:
+        message = await ctx.send(embed=card, view=view)
+    track.update(view=view, controls_message=message, message_id=message.id)
 
-        # Optional: if just turned ON and queue empty, prefill radio now
-        if AUTOPLAY_ENABLED[guild_id] and len(song_queue) == 0:
-            try:
-                await maybe_fill_radio(ctx)
-            except Exception:
-                pass
-
-    autoplay_button.callback = autoplay_toggle_callback
-    seek_view.add_item(autoplay_button)
-
-    # Messaging policy:
-    # - Seek/resume: edit existing NP message.
-    # - New song: disable old controls and send a fresh message.
-    if is_seek_resume and prev_msg_id:
-        try:
-            old = await ctx.channel.fetch_message(prev_msg_id)
-            await old.edit(content=None, embed=embed, view=seek_view)
-            now_playing_msg = old
-        except Exception:
-            now_playing_msg = await ctx.send(embed=embed, view=seek_view)
-    else:
-        now_playing_msg = await ctx.send(embed=embed, view=seek_view)
-
-    CURRENT_TRACK[guild_id]["message_id"] = now_playing_msg.id
-    CURRENT_TRACK[guild_id]["view"] = seek_view
-    CURRENT_TRACK[guild_id]["controls_message"] = now_playing_msg
-
-    # --- Throttled progress updater (avoid 429s) ---
-    async def update_progress():
-        last_bar = None
-        last_bucket = None
-        last_edit_mono = 0.0
-        MIN_EDIT_INTERVAL = 2.0  # raise to 3–4s if you still see 429s
-        bar_len = 20
-        loop = asyncio.get_running_loop()
-
-        while ctx.voice_client and ctx.voice_client.is_playing():
-            ct = CURRENT_TRACK.get(guild_id)
-            if not ct or now_playing_msg.id != ct.get("message_id"):
-                break
-
-            elapsed = get_elapsed()
-            if duration_secs:
-                filled = int(bar_len * (elapsed / duration_secs))
-            else:
-                filled = 0  # unknown duration
-            bucket = elapsed // 2  # mm:ss display changes every 2s
-
-            now_mono = loop.time()
-            if (filled != last_bar or bucket != last_bucket) and (now_mono - last_edit_mono) >= MIN_EDIT_INTERVAL:
-                prog = "▰" * filled + "▱" * (bar_len - filled)
-                embed.set_field_at(0, name="Duration", value=f"{prog} {fmt_ts(elapsed)} / {duration_str}")
-                try:
-                    await now_playing_msg.edit(embed=embed)
-                except Exception:
-                    pass
-                last_bar = filled
-                last_bucket = bucket
-                last_edit_mono = now_mono
-
+    async def progress():
+        last = None
+        while CURRENT_TRACK.get(guild_id) is track and active(ctx.voice_client):
+            elapsed = position(track)
+            if state.section and ctx.voice_client.is_playing():
+                a, b = state.section
+                if elapsed >= b:
+                    # Use a separate task: the replacement cancels this updater.
+                    asyncio.create_task(seek_to_position(a))
+                    return
+            signature = (elapsed // 5, len(song_queue), title_of(song_queue[0]) if song_queue else "",
+                         state.volume, state.label, AUTOPLAY_ENABLED[guild_id], track.get("paused_at"))
+            if last is not None and last != signature:
+                await refresh_panel(guild_id, track)
+            last = signature
             await asyncio.sleep(0.5)
 
-    CURRENT_TRACK[guild_id]["progress_task"] = asyncio.create_task(update_progress())
+    track["progress_task"] = asyncio.create_task(progress())
 
+
+@bot.command()
+async def pause(ctx):
+    """Pause the current track."""
+    await ctx.send(pause_player(ctx.voice_client, CURRENT_TRACK.get(ctx.guild.id), True))
+
+
+@bot.command()
+async def resume(ctx):
+    """Resume paused playback."""
+    await ctx.send(pause_player(ctx.voice_client, CURRENT_TRACK.get(ctx.guild.id), False))
+
+
+@bot.command(aliases=["vol"])
+async def volume(ctx, level: int | None = None):
+    """Show volume or set it with !volume 0–100."""
+    gid = ctx.guild.id
+    if level is not None:
+        if not 0 <= level <= 100:
+            await ctx.send("Choose a volume from 0 to 100.")
+            return
+        set_volume(gid, level)
+    await ctx.send(f"Volume · {SESSIONS[gid].volume}%")
+
+
+@bot.command(name="loop")
+async def loop_command(ctx, *, mode: str = ""):
+    """Repeat with !loop one, queue, off, 3 or 1:20 2:15."""
+    gid = ctx.guild.id
+    state = SESSIONS[gid]
+    track = CURRENT_TRACK.get(gid, {})
+    if (not active(ctx.voice_client) or not track.get("playback_id")) and mode.strip().lower() not in ("queue", "off"):
+        await ctx.send("Play a track first.")
+        return
+    try:
+        state.set_loop(mode.strip() or ("one" if state.mode == "off" else "off"),
+                       track.get("duration", 0))
+    except ValueError as exc:
+        await ctx.send(str(exc))
+        return
+    if state.section:
+        await track["seek"](state.section[0])
+    await ctx.send(f"Repeat · {state.label}")
+
+
+@bot.command(aliases=["recent"])
+async def history(ctx, limit: int = 10):
+    """Show the last 1–25 starts. Use !replay N for older entries up to 50."""
+    content, view = history_view(ctx, max(1, min(25, limit)))
+    await ctx.send(content, view=view, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command()
+async def replay(ctx, index: int = 1):
+    """Play a recent track now. 1 is the latest start."""
+    entries = SESSIONS[ctx.guild.id].history
+    if not 1 <= index <= len(entries):
+        await ctx.send("No track at that position in !history.")
+        return
+    result = await replay_item(ctx, entries[index - 1], ctx.author)
+    await ctx.send(result, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command()
+async def previous(ctx):
+    """Play the preceding track now."""
+    await replay.callback(ctx, 2)
 
 
 # ---------- Spotify Import ----------
@@ -1125,7 +1323,9 @@ async def spotify(ctx, *, url: str):
                 artists = ", ".join(
                     a["name"] for a in track.get("artists") or [] if a and a.get("name")
                 )
-                pending.append(f"{name} by {artists} audio")
+                pending.append({"title": f"{name} by {artists}", "url": f"{name} by {artists} audio",
+                                "requester": requester(ctx.author),
+                                "duration": int(track.get("duration_ms") or 0) // 1000})
 
             if not results.get("next"):
                 break
@@ -1199,7 +1399,7 @@ async def queue(ctx):
         if isinstance(it, dict):
             title = it.get("title") or "Unknown"
             url = it.get("url")
-            return f"{idx}. {title} — <{url}>" if url else f"{idx}. {title}"
+            return f"{idx}. {title} — <{url}>" if url and url.startswith("http") else f"{idx}. {title}"
         s = str(it)
         if s.startswith(("http://", "https://")):
             vid = extract_video_id(s)
@@ -1255,9 +1455,7 @@ async def queue(ctx):
 @bot.command()
 async def skip(ctx):
     """Skip the current song."""
-    if ctx.voice_client and ctx.voice_client.is_playing():
-        ctx.voice_client.stop()
-    else:
+    if not skip_current(ctx):
         await ctx.send("No song is currently playing.")
 
 @bot.command()
@@ -1371,7 +1569,8 @@ async def ytplaylist(ctx, *, arg: str):
 
         # Seed cache and enqueue as dict (better queue rendering)
         cache_title(vid_id, title)
-        song_queue.append({"title": title, "url": full_url})
+        song_queue.append({"title": title, "url": full_url,
+                           "requester": requester(ctx.author), "duration": int(e.get("duration") or 0)})
         added += 1
 
     await save_queue(ctx.guild.id)

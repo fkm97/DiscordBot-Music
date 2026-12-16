@@ -164,10 +164,96 @@ class MusicTests(unittest.IsolatedAsyncioTestCase):
         await self.app.spotify(self.ctx, url="https://open.spotify.com/playlist/example")
         self.voice.play.assert_called_once()
         self.assertEqual(self.app.CURRENT_TRACK[1]["query"], "First by Artist audio")
-        self.assertEqual(list(self.queue), ["Second by Artist audio"])
+        self.assertEqual([item["url"] for item in self.queue], ["Second by Artist audio"])
+        self.assertEqual(self.queue[0]["title"], "Second by Artist")
 
     def test_title_cache_evicts_oldest(self):
         self.app.MAX_CACHED_TITLES = 2
         for key in ("a", "b", "c"):
             self.app.cache_title(key, key)
         self.assertEqual(list(self.app.QUEUE_TITLE_CACHE), ["b", "c"])
+
+    async def test_volume_survives_next_track_and_stays_local(self):
+        self.queue.extend(["one", "two"])
+        await self.app.play_next(self.ctx)
+        await self.app.volume(self.ctx, 70)
+        self.assertEqual(self.player.volume, 0.7)
+        await self.app.volume(self.ctx, 101)
+        self.assertEqual(self.app.SESSIONS[1].volume, 70)
+        self.assertEqual(self.app.SESSIONS[2].volume, 50)
+        self.player.volume = 0
+        await asyncio.to_thread(self.voice.play.call_args.kwargs["after"], None)
+        self.assertEqual(self.player.volume, 0.7)
+        self.assertEqual(self.ctx.send.return_value.edit.call_args.kwargs["content"], None)
+
+    async def test_history_keeps_requester_and_skips_seek_duplicates(self):
+        self.queue.append({"url": "song", "title": "A", "requester": "Taylor"})
+        await self.app.play_next(self.ctx)
+        self.voice.is_playing.return_value = True
+        self.voice.stop.side_effect = lambda: setattr(self.voice.is_playing, "return_value", False)
+        self.app.YTDLSource.from_url_with_seek = AsyncMock(return_value=self.player)
+        await self.app.CURRENT_TRACK[1]["seek"](77)
+        history = self.app.SESSIONS[1].history
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["requester"], "Taylor")
+        self.assertFalse(self.app.SESSIONS[2].history)
+        self.assertEqual(self.app.CURRENT_TRACK[1]["base_seek"], 77)
+
+    async def test_skip_escapes_repeat_one(self):
+        self.queue.extend(["a", "b"])
+        await self.app.play_next(self.ctx)
+        self.app.SESSIONS[1].set_loop("one")
+        self.voice.is_playing.return_value = True
+        await self.app.skip(self.ctx)
+        self.voice.is_playing.return_value = False
+        await asyncio.to_thread(self.voice.play.call_args.kwargs["after"], None)
+        self.assertEqual(self.app.CURRENT_TRACK[1]["query"], "b")
+        self.assertEqual(self.app.SESSIONS[1].mode, "off")
+
+    async def test_queue_repeat_rotates_completed_song(self):
+        self.queue.extend(["a", "b"])
+        await self.app.play_next(self.ctx)
+        self.app.SESSIONS[1].set_loop("queue")
+        await asyncio.to_thread(self.voice.play.call_args.kwargs["after"], None)
+        self.assertEqual(self.app.CURRENT_TRACK[1]["query"], "b")
+        self.assertEqual(self.queue[0]["url"], "a")
+
+    async def test_replay_rechecks_membership(self):
+        self.ctx.author = SimpleNamespace(voice=None)
+        item = {"title": "song", "url": "url"}
+        result = await self.app.replay_item(self.ctx, item, self.ctx.author)
+        self.assertIn("Join", result)
+        self.assertFalse(self.queue)
+
+    async def test_paused_seek_remains_paused(self):
+        self.queue.append("a")
+        await self.app.play_next(self.ctx)
+        self.voice.is_paused.return_value = True
+        self.app.YTDLSource.from_url_with_seek = AsyncMock(return_value=self.player)
+        await self.app.CURRENT_TRACK[1]["seek"](100)
+        self.voice.pause.assert_called_once()
+        self.assertIsNotNone(self.app.CURRENT_TRACK[1]["paused_at"])
+
+    async def test_transition_updates_same_card_once_then_retires_it(self):
+        self.queue.extend(["a", "b"])
+        await self.app.play_next(self.ctx)
+        message = self.ctx.send.return_value
+        await asyncio.to_thread(self.voice.play.call_args.kwargs["after"], None)
+        message.edit.assert_awaited_once()
+        self.assertIsNotNone(message.edit.call_args.kwargs["view"])
+        await asyncio.to_thread(self.voice.play.call_args.kwargs["after"], None)
+        self.assertIsNone(message.edit.call_args.kwargs["view"])
+        self.assertEqual(message.edit.await_count, 2)
+
+    async def test_failed_section_seek_retires_panel_and_resets_repeat(self):
+        self.queue.append("a")
+        await self.app.play_next(self.ctx)
+        self.voice.is_playing.return_value = True
+        self.app.YTDLSource.from_url_with_seek = AsyncMock(return_value=None)
+        self.app.SESSIONS[1].set_loop("0:10 0:20", 100)
+        track = self.app.CURRENT_TRACK[1]
+        await track["seek"](10)
+        self.assertNotIn("view", track)
+        self.assertNotIn("playback_id", track)
+        self.assertEqual(self.app.SESSIONS[1].mode, "off")
+        self.assertIsNone(self.ctx.send.return_value.edit.call_args.kwargs["view"])
