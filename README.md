@@ -53,6 +53,14 @@ Join a voice channel, then send `!play song name` in a text channel. Once the bo
 
 The Now Playing controls support skipping, toggling autoplay, moving by 5 or 10 seconds, and jumping to a percentage or timestamp.
 
+## Automatic updates at startup
+
+Running `python music_bot.py` inside a dedicated virtual environment runs pip before importing the bot libraries. Each process start, including a systemd restart, checks and upgrades the packages in `requirements.txt` and their dependencies. Discord reconnects within the same process skip this step. System Python, packaged executables and the host FFmpeg installation are left alone.
+
+Startup waits for pip. Each network request has a 10-second socket timeout and one retry. There is no overall deadline. If pip fails, the bot logs the error and tries to start with the packages available. An incompatible release or a partial install can still prevent startup. There is no automatic rollback.
+
+For troubleshooting, run `MUSIC_BOT_AUTO_UPDATE=0 python music_bot.py`. For systemd, set `Environment=MUSIC_BOT_AUTO_UPDATE=0` in the service's `[Service]` section and reload and restart the unit. Inspect logs with `journalctl -u discordbot -b`.
+
 ## Storage and deployment
 
 The bot stores pending track names and URLs under `~/.discordbot-music/queues/` in the account running the process. Use persistent storage and the same service account across deployments. A restart restores pending tracks without reconnecting to voice or resuming the current song.

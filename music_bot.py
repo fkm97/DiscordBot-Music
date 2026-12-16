@@ -1,14 +1,50 @@
 import asyncio
 import datetime
 import json
+import os
 import random
 import re
+import subprocess
+import sys
 import tempfile
 import time
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Dict, Optional
 from urllib.parse import parse_qs, urlparse
+
+
+def upgrade_dependencies():
+    """Run before third-party imports, once per source-based startup."""
+    if os.environ.get("MUSIC_BOT_AUTO_UPDATE") == "0":
+        print("[updates] Automatic upgrades disabled.", flush=True)
+        return
+    if getattr(sys, "frozen", False) or sys.prefix == sys.base_prefix:
+        print("[updates] Skipping upgrades outside a Python virtual environment.", flush=True)
+        return
+
+    requirements = Path(__file__).resolve().with_name("requirements.txt")
+    print("[updates] Checking and upgrading project dependencies...", flush=True)
+    try:
+        subprocess.run(
+            [
+                sys.executable, "-m", "pip", "install",
+                "--upgrade", "--upgrade-strategy", "eager",
+                "--disable-pip-version-check", "--no-input",
+                "--retries", "1", "--timeout", "10",
+                "-r", str(requirements),
+            ],
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"[updates] Upgrade failed ({exc}). Attempting startup anyway.", flush=True)
+    else:
+        print("[updates] pip finished. Starting the bot.", flush=True)
+
+
+if __name__ == "__main__":
+    upgrade_dependencies()
+
 
 import aiohttp
 import discord
@@ -1361,10 +1397,3 @@ if __name__ == "__main__":
         # Clean up the aiohttp session when the bot stops
         if HTTP_SESSION is not None and not HTTP_SESSION.closed:
             asyncio.run(HTTP_SESSION.close())
-
-# HOW TO UPDATE LIBRARIES
-# python -m pip install --upgrade pip
-# pip list --outdated
-# CRITICAL LIBRARIES
-# pip install -U discord.py yt-dlp spotipy ffmpeg aiohttp
-
