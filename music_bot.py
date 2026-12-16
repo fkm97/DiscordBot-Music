@@ -1132,6 +1132,17 @@ async def spotify(ctx, *, url: str):
         await ctx.send(f"🎵 Added **{added}** tracks from Spotify playlist `{playlist_id}` to the queue.")
     except spotipy.exceptions.SpotifyException as e:
         await ctx.send(f"An error occurred while processing the Spotify playlist: {e}")
+        return
+
+    if not added:
+        return
+    voice = ctx.voice_client
+    if not voice and not ctx.author.voice:
+        await ctx.send("Join a voice channel and use !start to play the queue.")
+        return
+    if voice and not in_bot_channel(voice, ctx.author):
+        return
+    await play_next(ctx)
 
 # ---------- Queue (fast, no network, cached titles, no heavy previews) ----------
 @bot.command()
