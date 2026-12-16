@@ -10,6 +10,8 @@ from discord.ui import Button, View
 import asyncio
 import datetime
 import random
+import json
+import tempfile
 import re
 import time
 import aiohttp
@@ -239,6 +241,50 @@ CURRENT_TRACK: Dict[int, dict] = {}       # per-guild "now playing"
 # ---------- Queue ----------
 SONG_QUEUES = defaultdict(deque)  # guild_id -> pending tracks
 PLAYBACK_LOCKS = defaultdict(asyncio.Lock)
+QUEUE_DIR = Path.home() / ".discordbot-music" / "queues"
+QUEUE_SAVE_LOCKS = defaultdict(asyncio.Lock)
+
+
+def restore_queues():
+    for path in QUEUE_DIR.glob("*.json"):
+        try:
+            guild_id = int(path.stem)
+            items = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(items, list) or not all(
+                isinstance(item, str) or
+                (isinstance(item, dict) and isinstance(item.get("url"), str))
+                for item in items
+            ):
+                raise ValueError("Invalid queue")
+            SONG_QUEUES[guild_id] = deque(items)
+        except (OSError, ValueError) as exc:
+            print(f"Could not restore {path.name}: {exc}")
+
+
+def _write_queue(guild_id, items):
+    path = QUEUE_DIR / f"{guild_id}.json"
+    if not items:
+        path.unlink(missing_ok=True)
+        return
+    QUEUE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    output = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=QUEUE_DIR, delete=False
+    )
+    tmp = Path(output.name)
+    try:
+        with output:
+            json.dump(items, output)
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+async def save_queue(guild_id):
+    async with QUEUE_SAVE_LOCKS[guild_id]:
+        try:
+            await asyncio.to_thread(_write_queue, guild_id, list(SONG_QUEUES[guild_id]))
+        except OSError as exc:
+            print(f"Could not save queue for {guild_id}: {exc}")
 
 # ---------- yt-dlp options ----------
 ytdl_format_options = {
@@ -553,11 +599,13 @@ async def play(ctx, *, song_name):
         url = song_name.strip()
         title = await resolve_title_for_url(url) or url
         song_queue.append({"title": title, "url": url})
+        await save_queue(ctx.guild.id)
         await ctx.send(f"Added **{title}** to the queue.")
     else:
         # Text search fallback
         song_query = song_name + " audio"
         song_queue.append(song_query)
+        await save_queue(ctx.guild.id)
         schedule_title_prefetch(song_query)
         await ctx.send(f"Added {song_name} to the queue.")
 
@@ -577,6 +625,7 @@ async def remove(ctx, index: int):
         removed_song = song_list.pop(index - 1)
         song_queue.clear()
         song_queue.extend(song_list)
+        await save_queue(ctx.guild.id)
         await ctx.send(f"Removed {removed_song} from the queue.")
     except IndexError:
         await ctx.send("Could not find a song with that index.")
@@ -596,6 +645,7 @@ async def shift(ctx, index: int):
         song_list.insert(0, song)
         song_queue.clear()
         song_queue.extend(song_list)
+        await save_queue(ctx.guild.id)
         await ctx.send(f"Shifted {song} to the top of the queue.")
     except IndexError:
         await ctx.send("Could not find a song at that queue position.")
@@ -634,6 +684,7 @@ async def shuffle(ctx):
     random.shuffle(tmp)
     song_queue.clear()
     song_queue.extend(tmp)
+    await save_queue(ctx.guild.id)
     await ctx.send("Queue shuffled.")
 
 # ---------- Autoplay (Smart Radio) ----------
@@ -702,6 +753,7 @@ async def maybe_fill_radio(ctx):
             break
 
     if added:
+        await save_queue(guild_id)
         await ctx.send(f"🔁 Autoplay queued **{added}** related track(s).")
 
 
@@ -754,6 +806,7 @@ async def _play_next_locked(ctx, resume_data=None, seek_to: int | None = None):
             return
         while song_queue:
             item = song_queue.popleft()
+            await save_queue(ctx.guild.id)
             song = item.get("url") if isinstance(item, dict) else item
             provided_title = (item.get("title") or "") if isinstance(item, dict) else ""
 
@@ -1030,6 +1083,7 @@ async def spotify(ctx, *, url: str):
             results = await asyncio.to_thread(sp.next, results)
 
         song_queue.extend(pending)
+        await save_queue(ctx.guild.id)
         added = len(pending)
         await ctx.send(f"🎵 Added **{added}** tracks from Spotify playlist `{playlist_id}` to the queue.")
     except spotipy.exceptions.SpotifyException as e:
@@ -1082,10 +1136,7 @@ async def queue(ctx):
                 changed = True
 
         await asyncio.gather(*(upgrade(i) for i in range(start, end)))
-        # If changed, write back to the real deque so future calls are instant
-        if changed:
-            song_queue.clear()
-            song_queue.extend(items)
+        # Keep title upgrades local so an old page cannot overwrite the saved queue.
         return changed
 
     def render_line(idx: int, it) -> str:
@@ -1158,6 +1209,7 @@ async def clear(ctx):
     """Clears the entire song queue."""
     song_queue = SONG_QUEUES[ctx.guild.id]
     song_queue.clear()
+    await save_queue(ctx.guild.id)
     await ctx.send("🧹 The song queue has been cleared.")
 
 @bot.command()
@@ -1266,6 +1318,7 @@ async def ytplaylist(ctx, *, arg: str):
         song_queue.append({"title": title, "url": full_url})
         added += 1
 
+    await save_queue(ctx.guild.id)
     title = info.get("title", "playlist")
     await ctx.send(f"📃 Queued **{added}** tracks from **{title}**.")
 
@@ -1276,6 +1329,7 @@ async def ytplaylist(ctx, *, arg: str):
 # ---------- Run the bot ----------
 if __name__ == "__main__":
     try:
+        restore_queues()
         bot.run(DISCORD_BOT_TOKEN)
     finally:
         # Clean up the aiohttp session when the bot stops
